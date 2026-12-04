@@ -31,8 +31,12 @@ func NewProjectService(main *store.MainStore) *ProjectService {
 // Create 新建项目。
 //
 //   - defaultAccessMode 空串回落 "confirm"；非空必须合法，否则 400；
-//   - name 为空回落 path 的 basename；name 与 path 都空则 400（无意义的空项目）。
-func (s *ProjectService) Create(ctx context.Context, name, path, defaultAccessMode string) (*model.Project, error) {
+//   - name 为空回落 path 的 basename；name 与 path 都空则 400（无意义的空项目）；
+//   - workspaceID 空串回落服务端内置空间（ws-server），与 0009 迁移回填口径一致，
+//     保证旧客户端/桌面端旧版本的行为完全不变；
+//   - workspaceID 非空时必须对应一个真实存在的工作空间，否则 400 —— 绝不静默降级，
+//     否则会落出「指向不存在执行面的悬空项目」，其归属在任何端都显示不出来。
+func (s *ProjectService) Create(ctx context.Context, name, path, defaultAccessMode, workspaceID string) (*model.Project, error) {
 	name = strings.TrimSpace(name)
 	path = strings.TrimSpace(path)
 	if name == "" && path != "" {
@@ -49,10 +53,22 @@ func (s *ProjectService) Create(ctx context.Context, name, path, defaultAccessMo
 	} else {
 		mode = normalized
 	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		// 缺省落户服务端内置空间：与 0009 迁移回填 + scanProject 兜底三处同一口径。
+		workspaceID = store.BuiltinWorkspaceServerID
+	} else {
+		// 显式指定归属时必须校验存在性：悬空引用会让项目在任何端都"查不到宿主"，
+		// 前端只能退回服务端分组显示 —— 正是本次要根治的现象。
+		if _, err := s.main.Workspaces().Get(ctx, workspaceID); err != nil {
+			return nil, invalidArg("workspace_id 指向的工作空间不存在")
+		}
+	}
 	p := &model.Project{
 		ID:                "proj-" + newID(),
 		Name:              name,
 		Path:              path,
+		WorkspaceID:       workspaceID,
 		DefaultAccessMode: mode,
 	}
 	if err := s.main.Projects().Create(ctx, p); err != nil {
@@ -86,6 +102,9 @@ type UpdateProjectInput struct {
 	Pinned            *bool
 	Constraints       *string
 	PlanMode          *string
+	// WorkspaceID 迁移项目归属的执行面（如项目从服务端内置空间改挂到某台桌面设备）。
+	// nil = 不改；非 nil 时必须是真实存在的工作空间，否则 400（同 Create 口径）。
+	WorkspaceID *string
 }
 
 // Update 更新项目标量设置（名称 / 默认控制权限 / 置顶 / 约束 / 规划模式）。
@@ -126,6 +145,18 @@ func (s *ProjectService) Update(ctx context.Context, id string, in UpdateProject
 			return invalidArg("plan_mode 必须是 standard / always_plan / always_proceed")
 		}
 		next.PlanMode = normalized
+	}
+	if in.WorkspaceID != nil {
+		wsID := strings.TrimSpace(*in.WorkspaceID)
+		if wsID == "" {
+			// 显式置空 = 迁回服务端内置空间（不允许把项目改成"无归属"）。
+			next.WorkspaceID = store.BuiltinWorkspaceServerID
+		} else {
+			if _, err := s.main.Workspaces().Get(ctx, wsID); err != nil {
+				return invalidArg("workspace_id 指向的工作空间不存在")
+			}
+			next.WorkspaceID = wsID
+		}
 	}
 	return wrapStoreErr(s.main.Projects().Update(ctx, &next),
 		apperr.CodeNotFound, "项目不存在")

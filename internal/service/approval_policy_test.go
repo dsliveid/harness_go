@@ -69,7 +69,7 @@ func TestPolicyMergesSessionAndProjectRules(t *testing.T) {
 	ctx := context.Background()
 	policy, projSvc, sessSvc, sessions := newPolicyTestEnv(t)
 
-	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "confirm")
+	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "confirm", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestPolicyProjectRuleAutoAllowsInConfirmMode(t *testing.T) {
 	ctx := context.Background()
 	policy, projSvc, sessSvc, _ := newPolicyTestEnv(t)
 
-	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "confirm")
+	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "confirm", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestPolicyRulesGoneAfterProjectDelete(t *testing.T) {
 	ctx := context.Background()
 	policy, projSvc, sessSvc, _ := newPolicyTestEnv(t)
 
-	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "full")
+	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "full", "")
 	if err != nil {
 		t.Fatal(err)
 	}

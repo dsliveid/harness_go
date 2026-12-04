@@ -189,6 +189,38 @@ func (s *DeviceService) RecordHeartbeat(ctx context.Context, deviceID string, at
 // nowMillis 当前毫秒时间戳。
 func nowMillis() int64 { return time.Now().UnixMilli() }
 
+// ReplaceCapabilitiesFromHello 用端侧 hello 上报的**全量**清单重建该设备的能力投影
+// （P0 投影修复；由 device.Hub 的 OnCapabilities 回调注入）。
+//
+// 为什么在 service 层落库而不是在 gateway 直接调 store：网关铁律是「端侧只产事件，
+// 永不直写 DB」（gateway.go 头注释），落库一律经 Hub 回调 → service。
+//
+// 语义：
+//   - 整份覆盖设备能力（Capabilities().Replace 先删后插），不做增量拼接：
+//     hello 的 capabilities 就是端侧当前全量能力（协议能力 + plugin: 项），
+//     只有全量覆盖才能让「端侧删掉的能力」在投影上真正消失。
+//   - 空清单直接跳过（Hub 层已挡一次；这里再兜一次，避免把投影误清空）。
+func (s *DeviceService) ReplaceCapabilitiesFromHello(ctx context.Context, deviceID string, caps []model.Capability) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" || len(caps) == 0 || s.main == nil {
+		return
+	}
+	next := normalizeCapabilities(caps, deviceID)
+	if err := s.main.Capabilities().Replace(ctx, deviceID, next); err != nil {
+		logDeviceWarn("hello 上报的能力清单落库失败（工具投影可能过期）", deviceID, err)
+		return
+	}
+	if !hasPluginCapability(next) {
+		logDeviceWarn("hello 未携带本地已装工具清单（plugin: 项缺失），工具投影可能不完整", deviceID, nil)
+	}
+	if !hasNonPluginCapability(next) {
+		// 协议能力（workspace.list / fs.list 等）被全量覆盖抹掉会导致桌面端选目录立刻报
+		// 「该设备未申报目录列举能力」—— 线上级故障，但 hello 全量覆盖是对的不该擅自兜底，
+		// 所以只 warn 让运维可观测：端侧 hello 必须带完整 capabilities（含协议能力）。
+		logDeviceWarn("hello 上报的清单不含任何协议能力（非 plugin: 项），目录列举等能力协商可能失效", deviceID, nil)
+	}
+}
+
 // logDeviceWarn 设备域非致命错误日志（slog 默认 logger，避免把 logger 注入每处）。
 func logDeviceWarn(msg, deviceID string, err error) {
 	slog.Default().Warn(msg, "device_id", deviceID, "err", err)
@@ -316,6 +348,14 @@ func (s *DeviceService) Pair(ctx context.Context, clientKey string, req PairRequ
 		// 补偿删除：避免留下没有能力项的半成品设备（同一主库，无需跨库事务）
 		_ = s.main.Devices().Delete(ctx, d.ID)
 		return nil, err
+	}
+	// 投影完整性自检（P0 投影修复）：重配对会生成**新 device_id**、旧记录被删，
+	// 旧设备的能力投影随之消失；重建投影的**唯一**路径是客户端在配对请求里带全量清单。
+	// 客户端没带 → 投影落空，但配对本身必须成功（端点行为与既有测试不能破），故只记 warn，
+	// 让运维能从日志区分「端侧一项都没装」与「端侧根本没上报清单」。
+	if !hasPluginCapability(req.Capabilities) {
+		logDeviceWarn("客户端配对时未上报本地已装工具清单（plugin: 项缺失），工具投影可能不完整",
+			d.ID, nil)
 	}
 	s.limiter.reset(key)
 	// 自动为一个执行面客户端建工作空间（协议 §2.4.4）。
@@ -457,19 +497,70 @@ func partitionPluginKeys(caps []model.Capability) []string {
 	return out
 }
 
-// mergePluginCaps 把新插件清单合并进既有能力集合（纯函数，**保留协议能力**）。
+// mergePluginCaps 把新插件清单**追加**进既有能力集合（纯函数，**保留协议能力与既有插件项**）。
 //
-// 返回：待写回的全量能力项（协议能力原样 + 本次插件项）与回写给前端的裸 key 列表。
+// 语义边界（重要，勿与 replacePluginCaps 混淆）：
+//   - 这是**增量合并**：既有 `plugin:` 项全部保留，本次 keys 去重后追加；
+//   - 协议能力（workspace.list / fs.list 等）原样保留；
+//   - 仅用于「客户端只上报本次新增项」的历史场景；**服务端投影的推荐入口是全量覆盖**，
+//     见 ReplacePluginKeys / replacePluginCaps。
+//
+// 为什么必须显式分成两个函数：此前的实现把「合并」写成了「旧 plugin: 项整体作废」，
+// 即名字叫 merge 而语义是 replace —— 隐式默认的后果是客户端**批量安装**时只上报本次新增
+// 的几项，之前装的全被抹掉，投影与端侧真实清单永久分叉。语义必须由调用方显式选择。
 //
 // 三条边界必须守住：
 //   - 入参自带 `plugin:` 前缀 → 不重复加前缀（幂等，容忍调用方口径漂移）；
 //   - 重复 key → 去重（capabilities 表 (device_id,name) 唯一，重复插入会事务失败）；
 //   - 空串 / 纯空白 → 跳过（避免写出 name='' 的脏行）。
+//
+// 返回：待写回的全量能力项（协议能力原样 + 既有插件项 + 本次插件项）与本次写入的裸 key 列表。
 func mergePluginCaps(existing []model.Capability, keys []string) ([]model.Capability, []string) {
 	next := make([]model.Capability, 0, len(existing)+len(keys))
+	// 既有项（含既有 plugin: 项）全部保留：合并语义不丢任何已装项。
+	seen := make(map[string]struct{}, len(existing)+len(keys))
 	for _, c := range existing {
-		if strings.HasPrefix(c.Name, pluginCapabilityPrefix) {
-			continue // 旧插件清单整体作废（整份覆盖语义）
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		next = append(next, c)
+	}
+	written := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimPrefix(strings.TrimSpace(raw), pluginCapabilityPrefix)
+		if k == "" {
+			continue
+		}
+		full := pluginCapabilityPrefix + k
+		if _, dup := seen[full]; dup {
+			continue // 已装（既有或本次重复）→ 幂等跳过，但**不算本次新写入**
+		}
+		seen[full] = struct{}{}
+		written = append(written, k)
+		next = append(next, model.Capability{Name: full})
+	}
+	return next, written
+}
+
+// replacePluginCaps 用本次 keys **整份覆盖**插件清单（纯函数，**保留协议能力**）。
+//
+// 语义边界（重要，勿与 mergePluginCaps 混淆）：
+//   - 既有 `plugin:` 项**全部丢弃**，最终插件清单 == 本次 keys（去重后）；
+//   - 协议能力（workspace.list / fs.list 等）**原样保留**，绝不被本函数抹掉；
+//   - 这是「客户端本地是真源、服务端只做投影」的落点：投影是当前状态的函数，
+//     客户端每次上报全量清单，服务端整份覆盖。
+//
+// 返回：待写回的全量能力项与写入的裸 key 列表。
+func replacePluginCaps(existing []model.Capability, keys []string) ([]model.Capability, []string) {
+	next := make([]model.Capability, 0, len(existing)+len(keys))
+	for _, c := range existing {
+		if strings.HasPrefix(strings.TrimSpace(c.Name), pluginCapabilityPrefix) {
+			continue // 旧插件清单整体作废（全量覆盖语义）
 		}
 		next = append(next, c)
 	}
@@ -488,6 +579,33 @@ func mergePluginCaps(existing []model.Capability, keys []string) ([]model.Capabi
 		next = append(next, model.Capability{Name: pluginCapabilityPrefix + k})
 	}
 	return next, written
+}
+
+// hasPluginCapability 判断能力清单里是否存在客户端上报的 `plugin:` 项（纯函数）。
+//
+// 用途：配对 / hello 落库前的**投影完整性校验** —— 客户端没上报清单时不能静默写空，
+// 必须让运维能从日志看出「投影为空是因为端侧没报」，而不是「端侧真的一项都没装」。
+func hasPluginCapability(caps []model.Capability) bool {
+	for _, c := range caps {
+		if strings.HasPrefix(strings.TrimSpace(c.Name), pluginCapabilityPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNonPluginCapability 判断清单里是否存在非 `plugin:` 项（即协议能力）。
+//
+// 与 hasFsListCapability 一样只做「存在性」判断，**绝不**给 plugin: 做前缀通配匹配，
+// 因此不会污染目录列举能力协商（安全红线：plugin: 与协议能力命名空间零交集）。
+func hasNonPluginCapability(caps []model.Capability) bool {
+	for _, c := range caps {
+		name := strings.TrimSpace(c.Name)
+		if name != "" && !strings.HasPrefix(name, pluginCapabilityPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // PluginKeys 读取某设备的插件安装清单（返回**裸 key**，即已剥掉 plugin: 前缀）。
@@ -509,15 +627,43 @@ func (s *DeviceService) PluginKeys(ctx context.Context, deviceID string) ([]stri
 	return partitionPluginKeys(caps), nil
 }
 
-// SetPluginKeys 全量替换某设备的插件安装清单（保留既有协议能力）。
+// SetPluginKeys **增量合并**插件安装清单（保留既有协议能力与既有已装项）。
+//
+// ⚠️ 语义已澄清（P0 投影修复）：本方法是**合并**语义，不是全量替换 ——
+// 既有 `plugin:` 项全部保留，本次 keys 去重后追加。名字里的 Set 是历史包袱，
+// 真正的「全量覆盖」入口是 ReplacePluginKeys。
+//
+// 保留原因：既有调用方（如只上报本次新增项的批量安装流程）依赖增量语义，
+// 直接改成覆盖会让「本次只装了 1 个工具」把另外 9 个已装项抹掉。
 //
 // 语义：
 //   - 入参是**裸 key**（可带或不带 plugin: 前缀，两处都容错）；
-//   - 先读出现有能力 → 剔除所有 plugin: 项 → 追加新清单 → 一次性 Replace 写回；
+//   - 读出现有能力 → 保留协议能力与既有插件项 → 追加去重后的新清单 → 一次性 Replace 写回；
 //   - 协议能力（workspace.list / fs.list 等）**原样保留**，绝不被本方法抹掉。
 //
-// 返回写入后的裸 key 清单（服务端为准，前端不做乐观推算）。
+// 返回本次**新写入**的裸 key 清单（服务端为准，前端不做乐观推算）。
 func (s *DeviceService) SetPluginKeys(ctx context.Context, deviceID string, keys []string) ([]string, error) {
+	return s.writePluginKeys(ctx, deviceID, keys, mergePluginCaps)
+}
+
+// ReplacePluginKeys **全量覆盖**插件安装清单（保留既有协议能力）。
+//
+// ✅ 这是「客户端本地是真源、服务端 capabilities 表只是投影」的**推荐入口**：
+// 客户端每次上报**全量**已装清单，服务端整份覆盖（旧 plugin: 项全清 + 写入本次清单）。
+//
+// 为什么强调全量：投影是「当前状态」的函数，只有全量上报才能让卸载/回滚
+// 也在投影上体现；若客户端只上报增量，服务端无从得知「端侧删掉了哪个」。
+func (s *DeviceService) ReplacePluginKeys(ctx context.Context, deviceID string, keys []string) ([]string, error) {
+	return s.writePluginKeys(ctx, deviceID, keys, replacePluginCaps)
+}
+
+// writePluginKeys 两条入口的共同实现（仅语义函数不同）。
+//
+// 抽出来是为了让「设备校验 / 读现状 / 一次性 Replace 写回」这三步只有一份实现，
+// 避免两个入口在空 ID、设备不存在等边界上悄悄分叉。
+func (s *DeviceService) writePluginKeys(ctx context.Context, deviceID string, keys []string,
+	apply func(existing []model.Capability, keys []string) ([]model.Capability, []string),
+) ([]string, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return nil, invalidArg("设备 ID 不能为空")
@@ -529,7 +675,7 @@ func (s *DeviceService) SetPluginKeys(ctx context.Context, deviceID string, keys
 	if err != nil {
 		return nil, err
 	}
-	next, written := mergePluginCaps(existing, keys)
+	next, written := apply(existing, keys)
 	if err := s.main.Capabilities().Replace(ctx, deviceID, next); err != nil {
 		return nil, err
 	}

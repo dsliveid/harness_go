@@ -239,6 +239,10 @@ func NewRouter(d Deps) http.Handler {
 	// 语义：首帧全量快照 + 增量上下线事件；不做 Last-Event-ID 续传
 	// （设备状态是「当前态」，重连重拿快照即可 —— 详见 device_events_handler.go 头注释）。
 	mux.HandleFunc("GET /api/v1/devices/events", h.deviceEvents)
+	// 调试/联调派发端点（docs/Agent自驱动联调CLI实施计划.md §3）
+	// 与产品侧工具执行的区别：无 Run、无会话、无审批等待 —— 审批同步判定，
+	// 非只读工具直接 403。详见 device_tasks_handler.go 头注释。
+	mux.HandleFunc("POST /api/v1/devices/tasks", h.deviceTasks)
 
 	// 工作区宿主目录列举（L0 服务端宿主；docs/工作区宿主与目录选择对接约定.md）
 	// —— 只读、只列目录；落在 /api/** 下由全局 Auth 中间件强制令牌。
@@ -249,6 +253,14 @@ func NewRouter(d Deps) http.Handler {
 	// 制品下载 / 数据导出备份（R2 / R4，docs/基础功能边界与插件化可行性评估.md）
 	// —— 均落在 /api/** 前缀下，由全局 Auth 中间件强制令牌。
 	mux.HandleFunc("GET /api/v1/artifacts/{id}", h.downloadArtifact)
+	// 可发布制品目录与二进制下载（工具分发 P1 发布侧，迁移 0016）：
+	// 列表带可选 device_id → 按该设备已装投影标注差量动作（install/upgrade/skip/blocked）；
+	// download 直接返回 <dataDir>/artifacts/<kind>/<name>/<version>/pkg.zip 的字节流
+	// （application/zip，支持 Range）。差量口径复用 artifact_plan.PlanInstall。
+	// ⚠️ 注册顺序无关（Go 1.22 mux 按模式特异性匹配，"{id}/download" 优先于 "{id}"），
+	// 但刻意紧邻 CAS 下载写在一起，提醒后来者二者语义不同。
+	mux.HandleFunc("GET /api/v1/artifacts", h.listArtifacts)
+	mux.HandleFunc("GET /api/v1/artifacts/{id}/download", h.downloadArtifactURL)
 	// R2 会话导出（含消息、tool_events、快照引用；application/zip 流）
 	mux.HandleFunc("GET /api/v1/sessions/{sid}/export", h.exportSession)
 	// R2 全量备份 / 恢复（owner 专用：handler 内校验 users.role）

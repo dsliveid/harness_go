@@ -57,7 +57,11 @@ func TestPartitionPluginCaps(t *testing.T) {
 	}
 }
 
-// TestMergePluginCapsPreservesProtocolCaps 合并新清单时必须原样保留协议能力。
+// TestMergePluginCapsPreservesProtocolCaps 合并新清单时必须原样保留协议能力与既有已装项。
+//
+// ⚠️ 语义已于 P0 投影修复澄清：merge 是**合并**，不再是「旧 plugin: 项整体作废」。
+// 旧断言「plugin:tool:stale_tool 必须被剔除」正是 D-A 缺陷本身（名字叫 merge 而实现是
+// replace），已随之改为「必须保留」；需要整份覆盖语义请改用 replacePluginCaps。
 //
 // 覆盖三种边界：
 //   - 入参自带 plugin: 前缀 → 不重复加前缀；
@@ -66,21 +70,21 @@ func TestPartitionPluginCaps(t *testing.T) {
 func TestMergePluginCapsPreservesProtocolCaps(t *testing.T) {
 	existing := []model.Capability{
 		{Name: "workspace.list", Version: "1.0"},
-		{Name: "plugin:tool:stale_tool"}, // 旧清单：必须被剔除
+		{Name: "plugin:tool:stale_tool"}, // 既有已装项：合并语义下必须保留
 	}
 	keys := []string{"tool:read_file", "plugin:mcp:github", "tool:read_file", "", "   "}
 	caps, written := mergePluginCaps(existing, keys)
 
 	// 协议能力必须保留，且只剩一份
 	proto := 0
-	stale := 0
+	kept := 0
 	plugins := make(map[string]bool, len(caps))
 	for _, c := range caps {
 		switch c.Name {
 		case "workspace.list":
 			proto++
 		case "plugin:tool:stale_tool":
-			stale++
+			kept++
 		default:
 			plugins[c.Name] = true
 		}
@@ -88,8 +92,8 @@ func TestMergePluginCapsPreservesProtocolCaps(t *testing.T) {
 	if proto != 1 {
 		t.Fatalf("协议能力 workspace.list 必须保留恰好 1 份，实际 %d 份", proto)
 	}
-	if stale != 0 {
-		t.Fatalf("旧插件清单 plugin:tool:stale_tool 必须被剔除，实际残留 %d 份", stale)
+	if kept != 1 {
+		t.Fatalf("合并语义必须保留既有已装项 plugin:tool:stale_tool，实际残留 %d 份", kept)
 	}
 	if !plugins["plugin:tool:read_file"] || !plugins["plugin:mcp:github"] {
 		t.Fatalf("新清单未按 plugin: 前缀写入：%v", plugins)

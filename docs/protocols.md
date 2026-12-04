@@ -19,7 +19,7 @@
 | 4 | SSE 传输协议（**3 条流**：Run 事件 / 设备状态 / 会话列表） | 本文件 §4 + `internal/api/sse.go`、`device_events_handler.go`、`session_events_handler.go` | `TestEndToEndChatFlow`（续传补发）+ `internal/api/device_events_test.go` + `internal/api/session_events_test.go` + `domain_events_test.go` | ✅ 冻结（③ 含未读与领域信号，2026-11 补齐） |
 | 5 | 审批协议 | `internal/approval` | `internal/approval/gate_test.go` + `TestEchoToolInvokedAndRecorded` | ✅ 冻结（跨端仲裁 C-7 已实现，见 §6.4） |
 | 6 | 设备协议 | 本文件 §6（`internal/device` + `internal/service/device_service.go`） | `internal/device/gateway_chain_test.go`（全链）+ `dev/e2e-c.ps1`（真实二进制 + 真 `cmd/fake-runner`） | ✅ 已实现（C 阶段收口） |
-| 7 | 插件协议 | `pkg/toolapi.Manifest` + 本文件 §7 | `internal/plugins/echo`（内置形态）+ `registry_test.go` | 🟡 内置形态冻结、MCP/HTTP/包待 E |
+| 7 | 插件协议 | `pkg/toolapi.Manifest` + 本文件 §7 | `internal/plugins/echo`（内置形态）+ `registry_test.go`；外部形态见 `internal/mcp/*_test.go`、`internal/market/format_test.go` | ✅ 冻结（MCP 三传输 / HTTP manifest / 本地工具包均已落地，见 §7.2） |
 
 ---
 
@@ -263,6 +263,7 @@ fixture：`internal/approval/gate_test.go`（超时拒绝 / ctx 取消拒绝 / �
 | 正式审批跨端 | `approvals.requested_by_device` / `decided_by_device`；`RequiredDeviceID` + `strict_approval_device` | ✅ C-7 |
 | 端侧结果 | 一律 `source_trust=untrusted`（服务端必须复检高风险结果） | ✅ C-4 强制覆盖；C-5 落库 |
 | 降级 | 端侧不可用时降级 `executor=server`（不变量 5），不向用户报错 | ✅ C-4 派发器即时降级；C-5 执行面接线 |
+| 调试派发端点 | `POST /api/v1/devices/tasks`（需用户令牌）：审批**同步**判定只放行只读工具；`degraded` 显式 5xx（**不**静默降级） | ✅ P0（docs/Agent自驱动联调CLI实施计划.md §3） |
 
 **C-4 派发铁律（`internal/device/dispatcher.go`，已由 `dispatcher_test.go` + `dev/e2e-c4.ps1` 断言）**：
 - `task_id` **恒等于 `tool_event_id`**（幂等键）；端侧缓存已完成 task_id，断线重派只回放结果不重复执行。
@@ -283,6 +284,7 @@ fixture：`internal/approval/gate_test.go`（超时拒绝 / ctx 取消拒绝 / �
 | POST | `/api/v1/devices/pair` | **免令牌**（凭码即凭据）→ `{device_id, device_token(hgd_*), ws_path, protocol_version}` |
 | GET | `/api/v1/devices` | 需用户令牌（含能力项；回显 `pair_ttl_s/heartbeat_s/offline_after_s`） |
 | DELETE | `/api/v1/devices/{did}` | 需用户令牌（204；重复吊销 404 `device.not_found`） |
+| POST | `/api/v1/devices/tasks` | 需用户令牌（调试/联调派发：无 Run、无会话；审批同步判定只放行只读工具，写类 403 `device.approval_required`；`degraded=true` → 503 `device.no_online_device`，**绝不 200**） |
 
 **防枚举铁律（已由 `internal/device/paircode_test.go` + `dev/e2e-c2.ps1` 断言）**：
 码不存在 / 已消费 / 已过期 / 格式非法 → 一律 401 `device.pair_code_invalid`（不可区分）；
@@ -354,6 +356,9 @@ tools.Runner.Run(req)
 
 - 端口为 `tools.DeviceExecutor`（在**使用方包**定义窄接口），经 `SetDeviceExecutor` 后置注入；
   nil 时行为与 C 阶段前**完全一致**（既有调用点与测试零改动）。
+- **派发闸门（P3-3）**：上图中的「静默降级」只覆盖 `ErrDeviceUnavailable`（端侧不可用）。
+  若设备在线但**未安装该工具**，派发器返回 `ErrToolNotInstalled` 且 `Degraded=false`，
+  **禁止降级本地执行、禁止改派其他设备**——语义见 §7.3。
 - 落库：`tool_events.executor` / `device_id` / `source_trust`（端侧恒 `untrusted`，供阶段 F 复检）。
 - fixture：`internal/tools/device_runner_test.go`（9 测试：success / 无设备降级 / `Degraded` 降级 /
   写帧失败降级 / 端侧真实失败不重跑 / server 工具永不触端 / nil 端口保持旧行为 / 降级仍走本地 router）。
@@ -425,8 +430,155 @@ type Plugin  interface { Start(ctx) error; Stop(ctx) error; Tools() []Tool; Heal
 - **装配点唯一**：`cmd/harness-go/plugins.go` 的 `builtinFactories`（新增插件只加一行）。
 - **分层守护**（depguard）：`internal/plugins/...` 与 `pkg/toolapi` **禁止** import
   `internal/{store,llm,agent,api,service}`。
-- 阶段 E 待补：MCP 三传输（stdio/SSE/HTTP）、HTTP manifest 发现、本地工具包
-  （`pkg.zip` = manifest + 多平台可执行 + 签名 → 子进程 stdio JSON-RPC，复用 MCP 代码路径）、信任分级与安装/卸载/回滚。
+- 阶段 E 状态（**已落地**，2026-12 回填；本节只登记已实现的形状，不做未来规划）：
+  - `MCP 三传输`：stdio / SSE / HTTP 已实现于 `internal/mcp/client.go::connect`（`TransportStdio` / `TransportSSE` / `TransportHTTP` 三分支，分别对应 `sdkmcp.CommandTransport` / `SSEClientTransport` / `StreamableClientTransport`）。
+  - `HTTP manifest 发现`：`internal/mcp/httpplugin.go`，固定路径常量 `HTTPManifestEndpoint = "/manifest.json"`、`HTTPToolCallEndpoint = "/tools/call"`；远端 manifest 与内置插件 `//go:embed`、本地包内 `manifest.json` **完全同构**（唯一一套 Manifest）。
+  - `本地工具包`：`internal/market/{format,pack}.go`。包格式 = `manifest.json` + `DIGESTS`（sha256 逐文件）+ `SIGNATURE`（ed25519 对 DIGESTS 原始字节）+ `bin/<goos>_<goarch>/<binary>`；安装后仍走「子进程 + stdio JSON-RPC」，**复用 `internal/mcp` 的 stdio 代码路径**，包来源差异只在 `internal/market` 处理。
+  - `信任分级`：`market.Trust` 三值 `builtin` / `signed` / `unsigned`。`signed` = 对受信公钥校验通过；`unsigned` 默认**拒绝安装**（须显式 `allow_unsigned`）；**签名存在但校验失败一律硬拒**（防篡改优先于策略放行）。
+  - `安装/卸载/回滚`：`/api/v1/packages` 系列端点见 §7.4；**端侧**安装器流水线见 §7.4 末注（`harness_desktop` 的 `hd-runner/src/installer`），服务端只负责「登记目录 + 计算差量 + 收清单」。
+
+### 7.1 制品目录 `artifacts`（发布侧）与 `tool_packages`（安装侧）
+
+> 🔴 **两表不可合并**（`internal/store/migrations/main/0016_artifacts.sql` 头注释已明确写死该铁律）。
+
+| 维度 | `artifacts`（发布侧目录，主库 0016） | `tool_packages`（安装侧状态，主库 0004） |
+| --- | --- | --- |
+| 语义 | **可发布制品目录**：有哪些东西可以被下发 | **本机已安装状态**：这台服务端当前装了什么 |
+| 粒度 | `(kind, name, version)`，`UNIQUE(kind, name, version)`（`idx_artifacts_kind_name_version`） | 一包一行，只存**当前启用版本** + `previous_version` 回滚指针 |
+| 多版本 | ✅ 天然并存——客户端可能停在旧版，必须能下载历史版本 | ❌ 只存当前生效版本 |
+| 数量示例 | 某工具发布 1.0/1.1/1.2 → **3 行** | 本机装 1.1 → **1 行** |
+| 关键列 | `kind` / `name` / `version` / `risk` / `install_mode` / `deps_json` / `entrypoint` / `content_hash` / `signature` / `origin` / `min_host_version` | `id` / `version` / `previous_version` / `trust` / `namespace` / `install_path` / `binary_rel_path` / `manifest_json` / `signature` / `enabled` |
+| 数据流向 | 包产物（`internal/market` 的 pkg.zip）→ **登记进本表**（单向派生） | 安装器落盘后写入；`previous_version` 供回滚 |
+
+**职责边界（写进文档即为约束）**：
+- `artifacts` **不参与**「本机装了什么」的判定。判断「装了哪些」只看 `capabilities` 的 `plugin:` 命名空间投影（服务端）与端侧注册表（客户端），绝不查 `artifacts`。
+- `tool_packages` **不参与**「有哪些版本可下载」的判定。要算差量（upgrade / skip / blocked），必须同时读两表：以 `artifacts` 取「全部可发布版本」、以设备已装投影取「当前版本」，再交给 `service.PlanInstall` 纯函数计算。
+- 合并两表的后果（原文照抄迁移注释）：要么丢失「可下载的历史版本」，要么丢失「回滚指针」。
+
+**读取路径（已实现）**：`internal/service/artifact_catalog_service.go` —— `List`（按 kind 列目录）/ `ListVersions`（按 `(kind,name)` 列全部版本）/ `Get` / `Register`（重复版本 → 409 `conflict`）/ `Annotate`（用 `PlanInstall` 为目录行标注该设备的 `install` / `upgrade` / `skip` / `blocked`）。
+
+**登记入口守卫（唯一入口，不可绕过）**：`Register` 在落库前校验 `risk` 与 `signature` **均非空**，任一为空即返回 `invalid_argument` 拒绝登记。
+
+- 为什么必须落在这个唯一入口、而不是某一条调用路径（如 `ArtifactRegistry.registerOne`）：后续新增人工导入、扩展市场等登记来源只要走 `Register` 就天然被拦住，不会把已修好的 P0 重新打开。
+- 为什么不能放过空值：端侧 `parse_risk("")` 返回 `BadManifest`，而 `list_pending` 按条消费，**一条空 risk 就会让整批安装 0 成功**；空 `signature` 则必然 `MissingSignature`。且响应体的 `signature` 带 `json:"signature,omitempty"`，空值会让字段**整个消失**，排查时看不到「字段在但为空」，定位成本更高。
+- 口径：**宁可不在列表里，也不下发一条必然装不上的制品。**
+
+**签名信任模型（跨端唯一口径）**：
+
+| 环节 | 主体 | 事实 |
+|---|---|---|
+| 产出 | 发布方 | 包内生成 `DIGESTS`（首行 `SHA256`，逐行 `<包内相对路径>:<sha256hex>`，见 `internal/market/format.go::BuildDigests`）与 `SIGNATURE`（对 **DIGESTS 原始字节**的 ed25519 签名 hex，见 `internal/market/format.go::Sign`） |
+| 转发 | 服务端 | **仅原样转发**包内 `SIGNATURE` 到 `artifacts.signature` 与列表响应；**不重新签名、不持有私钥** |
+| 验签 | 端侧 | 以 `DIGESTS + SIGNATURE` 为**信任根**：对 DIGESTS 原始字节做 ed25519 校验；包内缺 `DIGESTS` → `MissingDigests`，缺 `SIGNATURE` → `MissingSignature` |
+| 绑定 | 端侧 | 验签通过后，再用 `content_hash`（**整包 `pkg.zip` 的 sha256**）把「服务端元数据」与「实际下载到的包」绑定 |
+
+顺序不可颠倒：摘要只能证明「内容与清单一致」，**不能证明清单本身可信**（攻击者可同时篡改制件与清单里的 `content_hash`）；只有先验签，摘要比对才有意义。`DIGESTS` 覆盖包内 `manifest.json` 与每个 bin 的 sha256，因此验签通过即同时钉死了清单与二进制的完整性。
+
+⚠️ 曾存在的跨端错位（已修复，勿回归）：端侧旧实现用自造载荷 `hd-artifact-v1\n<kind>\n<name>\n<version>\n<content_hash>` 验签，而服务端从未按该语义签过任何东西，导致任何服务端 `market` 产出的真实制品在端侧必然 `BadSignature`。现端侧已对齐服务端语义（`DIGESTS` 字节为载荷），旧载荷定义仅作反例保留、**禁止用于验签**。
+
+**制品 fixture 的回归方式（CI 门禁已落地）**：
+
+两侧单测各自全绿也无法发现上述错位——因为每一侧都只在跟自己的假设对齐。唯一可靠判据是「用服务端当前实现重新生成 fixture，再比字节」。
+
+| 环节 | 位置 / 命令 |
+|---|---|
+| 生成侧 | `scripts/gen-artifact-fixture.go`：调用真实 `market.BuildPackage`，用固定种子派生 ed25519 密钥，产出 `pkg.zip` + `public_key.txt` + `expect.json`（逐字节可复现） |
+| 本地重跑 | `.\scripts\gen-artifact-fixture.ps1`（Windows）或 `./scripts/gen-artifact-fixture.sh` |
+| 消费侧 | `harness_desktop/crates/hd-runner/tests/artifact_cross_lang.rs`（6 条：正向必过 + 篡改包 / 错 content_hash / 空信任库 / 错公钥四条必失败 + fixture 自检） |
+| CI 弱校验 | `protocol-gate` 的「校验 fixtures 改动须有 protocol-sync 标签」把 `crates/hd-runner/tests/fixtures/artifact/` 列入 `GUARDED`——手改 fixture 必须带 `protocol-sync` 标签 |
+| CI 强校验 | 配置 `HARNESS_GO_TOKEN` 时，`protocol-gate` 会真正重新生成制品 fixture 并 `git diff --exit-code`，不一致即失败 |
+| CI 测试 | `cargo test -p hd-runner --test artifact_cross_lang --locked` |
+
+**何时必须重新生成制品 fixture**：改动 `internal/market/format.go`（`BuildDigests` / `Sign` / 摘要格式）、`internal/market/pack.go`（`pkg.zip` 包结构）、或端侧 `installer/verify.rs` 的验签载荷语义。
+
+**完整安装流水线测试（E-07，防「零件全绿、整机不通」）**：
+
+本节交付发生过的两次事故（P0 空 risk、R1 签名载荷漂移）根因完全相同——**两侧单测各自全绿，串联即断**。原因是缺一条「跑完整条流水线」的测试。现由两侧配对覆盖：
+
+```mermaid
+graph LR
+    A["Go 服务端半段<br/>internal/api/artifact_pipeline_test.go"] -->|验证产出的响应契约| B["客户端假设的契约"]
+    B --> C["Rust 客户端半段<br/>hd-runner/tests/install_pipeline_e2e.rs"]
+    C -->|真实 HTTP + 验签 + 落盘 + 注册| D["Router.tool_names() 可查"]
+    style D fill:#d8f0d8
+```
+
+| 环节 | 文件 | 断言要点 |
+|---|---|---|
+| 服务端半段 | `internal/api/artifact_pipeline_test.go` | 列表响应 `checked=true`；`risk`/`signature`/`content_hash`/`entrypoint`/`download_path` **均非空**；下载字节与磁盘 `pkg.zip` **逐字节相等**；含 `../` 的恶意 id 被拒且不触发 500 |
+| 客户端半段 | `crates/hd-runner/tests/install_pipeline_e2e.rs` | 真实 HTTP `list_pending` → 真实 HTTP `download` → 验签 → 落盘 → 注册；**总判据 = `Router` 中能查到该工具名** |
+| 客户端反向 | 同上（4 条） | 篡改包 / 错公钥 / 空信任库 / 空 `risk` 均被拒，且**已装记录不被污染**；与内置工具同名时注册被显式拒绝 |
+
+🔑 **总判据为什么是 `Router` 可查，而不是 `InstallStatus == Installed`**：后者可能是「落盘了但没注册」的假成功——工具不在 Router 里，服务端却以为可派发，实际每次调用必然失败。`entrypoint` 为空就会触发这条路径（端侧 `SkippedNoEntrypoint`），这也是本测试实际抓到过的问题。
+
+**差量/批量/卸载的纯逻辑层**：`internal/service/artifact_plan.go` —— `PlanInstall` / `PlanBatch` / `PlanUninstall`，零 IO、输入顺序无关、绝不返回 nil slice；已装投影的 key 口径复用 `plugin:` + `tool:` 前缀约定（`InstalledRefsFromCapabilities`），**协议能力 `fs.list` 与工具 `fs_list` 永不互相匹配**。
+
+### 7.2 工具视图的 `plugin:` 投影语义（按会话归属设备）
+
+**能力 key 形状（唯一口径，与 `web/src/stores/pluginStore.ts` 的 `KEY_PREFIX` 逐字对齐）**：
+
+```
+plugin:tool:<name>     内置工具的已装条目
+plugin:mcp:<server>    MCP Server
+plugin:skill:<name>    技能
+```
+
+写入时统一补 `plugin:` 前缀（`internal/service/device_service.go::pluginCapabilityPrefix = "plugin:"`），读出时剥前缀（`partitionPluginKeys`，**唯一判据纯函数**）。
+
+**服务端投影链路（一次 Run）**：
+
+```
+session.WorkspaceID → workspaces.DeviceID → devices.capabilities_hash（缓存键）
+                    → capabilities.ListByDevice → partitionPluginKeys → installedSet
+```
+
+实现位置：`internal/service/toolview.go::ToolView.RefsForSession`（唯一入口），调用点在 `internal/service/run_service.go::CreateRunWithSystem` 内、与 `resolveToolPolicy` **同一作用域同一份 `sess`**。
+
+| 会话情形 | 注入结果 |
+| --- | --- |
+| `WorkspaceID` 为空（纯对话） | 全量 base（档位由 `resolveToolPolicy` 裁决，通常 `readonly`） |
+| 内置 `ws-server` | 全量 base（执行面就是服务端本地，不加任何标注） |
+| `workspace.DeviceID = X` | **X 已装的工具** + 「服务端专属工具」（描述追加「（仅服务端执行）」标注） |
+| 解析失败（悬空 workspace / 未绑设备 / 设备已吊销） | **fail-closed 返回零工具**（`RefsOrNone` → `nil`），**绝不回落全量** |
+
+**两条补注**：
+- 「服务端专属」判据 = `Spec.Normalized().Executor == toolapi.ExecutorServer`（必须用 `Normalized()`：零值 `Executor == ""` 会被补成 `ExecutorServer`，直接用裸字段会把 `spawn_subagent` 等误判为非服务端专属从而在客户端空间**错误隐藏**）。
+- 缓存键是 `devices.capabilities_hash`，缓存内容是 `installedSet`（**不是** ToolRef 切片）：base 每轮重新取，保证 `PATCH /tools/tiers` 改档下一轮即生效；设备未上报 hash（空串）时走短 TTL（5s），避免「刚装的工具必须重启服务端」。
+
+### 7.3 派发闸门 `ErrToolNotInstalled`（不可重试、禁止降级改派）
+
+定义：`internal/device/dispatcher.go::ErrToolNotInstalled = errors.New("device: 目标设备未安装该工具")`。
+
+| 错误 | 前提 | 调用方必须做什么 |
+| --- | --- | --- |
+| `ErrDeviceUnavailable` | 端侧**不可用**（不在线 / 写帧失败） | **静默降级**本地执行（不变量 5），不向用户报错 |
+| `ErrToolNotInstalled` | 设备是好的，**只是没装这个工具** | **明确失败**：不降级本地、不改派其他设备、不标 `Degraded` |
+
+**为什么不降级**：降级到本地 = 在**错误的机器**上执行（用户让手机空间里的 Agent 改文件，结果动的是服务端工作区）；改派其他设备 = 越权改派。二者都会让执行面失真，比「功能缺失」严重得多。
+
+**实现要点**（`Dispatcher.dispatch` 内，`sendToCandidates` 未发出且 `errors.Is(lastErr, ErrToolNotInstalled)` 时）：
+- 返回 `TaskResult{Status: model.ToolError, SourceTrust: model.TrustUntrusted, Degraded: **false**}` + 原 error；
+- 文案含「未安装」+ 工具名 + 设备 ID，让模型理解重试无用，不再反复调用；
+- 判据 `deviceHasTool`（`dispatcher.go::deviceHasTool`）容错三种清单口径：裸名 `read_file`、`tool:read_file`、`plugin:tool:read_file`；**不做前缀通配**，协议能力名与工具名互不匹配。
+- fixture：`internal/device/dispatcher_toolgate_test.go`（含 `TestDispatchGateAutoPickFiltersUninstalled`）。
+
+### 7.4 工具分发的 HTTP 端点（服务端侧实况）
+
+| 方法 | 路径 | 语义 | 实现 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/artifacts?kind=&device_id=` | 列可发布制品目录；带 `device_id` 时逐项标注 `install`/`upgrade`/`skip`/`blocked`（设备不存在 → 404 `device.not_found`，**绝不**降级成「返回全部无动作」） | `internal/api/artifact_handler.go::listArtifacts` |
+| GET | `/api/v1/artifacts/{id}/download` | 取制品下载地址（**本轮为占位 URL**，真实制品存储未接入） | 同上 `downloadArtifactURL` |
+| GET | `/api/v1/artifacts/{id}` | ⚠️ **语义不同**：按 sha256 从快照 CAS 取二进制流（会话导出附件等），与工具分发无关；打错端点只会得 404 `not_found` | `downloadArtifact` |
+| GET | `/api/v1/packages` | 列本机已装工具包（`tool_packages`） | `internal/api/market_handler.go::listPackages` |
+| POST | `/api/v1/packages/install` | 安装本地 pkg.zip（`{"path": "<zip 路径>"}`；一期只接受服务端本地路径） | `installPackage` |
+| POST | `/api/v1/packages/{id}/rollback` | 按 `previous_version` 回滚 | `rollbackPackage` |
+| DELETE | `/api/v1/packages/{id}` | 卸载 | `uninstallPackage` |
+| POST | `/api/v1/packages/{id}/enable` · `/disable` | 启停 | `enablePackage` / `disablePackage` |
+
+> 端侧（桌面端）安装器流水线不在本文件范围内，归属 `docs/系统内置工具可安装性与多端协同.md` §4.2 与 `harness_desktop` 的 `hd-runner/src/installer/mod.rs`（① 幂等 → ② 路径安全 → ③ 版本门槛 → ④ 依赖探测 → ⑤ 审批 → ⑥ 下载 → ⑦ 验签 → ⑧ hash 比对 → ⑨ 落盘 → ⑩ 写注册表 → ⑪ 注册 Router → ⑫ 回执全量清单）。
+>
+> 移动端不参与上述第 1~2 环节（无制品下载、无安装器），只做纯能力声明并复用第 3~5 环节，
+> 详见 `docs/移动端工具声明式能力规划.md`（方案 A）。
 
 ---
 
@@ -485,7 +637,7 @@ var Assets embed.FS
 | ② 单二进制冷启动 | 冷启动 → 多轮真实对话 | ✅ |
 | ③ 重启不丢 | kill 后未完成 Run 置 `interrupted`（`RecoverInterrupted`） | ✅ |
 | ④ 免登直达 | `GET /?user_name=&pwd=` → 302 + Cookie，地址栏无 query | ✅ |
-| ⑤ 7 类协议冻结 + fixture | 本文件 §1~§7 | ✅（§6 设备协议已全量实现，见 §6.5 出口 fixture 表；§7 内置形态已冻结，MCP/HTTP/包随 E） |
+| ⑤ 7 类协议冻结 + fixture | 本文件 §1~§7 | ✅（§6 设备协议已全量实现，见 §6.5 出口 fixture 表；§7 含 MCP/HTTP/本地包，见 §7.1~§7.4，2026-12 状态回填） |
 
 ---
 

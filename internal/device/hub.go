@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"harness-go/internal/model"
 )
 
 // ============ 在线连接注册表 + 心跳超时判定（阶段 C-3） ============
@@ -42,6 +44,13 @@ type HubOptions struct {
 	OnOnline func(ctx context.Context, deviceID string)
 	// OnHeartbeat 收到 ping（service 注入 Devices().UpdateHeartbeat）。
 	OnHeartbeat func(ctx context.Context, deviceID string, at int64, load json.RawMessage, capsHash string, proto int)
+	// OnCapabilities 端侧 hello 上报的**全量**已装清单（P0 投影修复，service 注入）。
+	//
+	// 为什么不并入 OnHeartbeat：PingPayload 根本不携带清单，而 OnHeartbeat 有
+	// cmd / cmd/device-e2e / integration_test 等多个注入点，扩签名会全面波及。
+	// 新增一个**可选**回调（nil 即不落投影）改动面最小，语义也更诚实：
+	// 只有真正携带清单的 hello 帧才会触发它。
+	OnCapabilities func(ctx context.Context, deviceID string, caps []model.Capability)
 	// OnOffline 设备离线（service 注入 Devices().MarkOffline）。
 	OnOffline func(ctx context.Context, deviceID string)
 }
@@ -59,6 +68,7 @@ type Hub struct {
 
 	onOnline    func(ctx context.Context, deviceID string)
 	onHeartbeat func(ctx context.Context, deviceID string, at int64, load json.RawMessage, capsHash string, proto int)
+	onCaps      func(ctx context.Context, deviceID string, caps []model.Capability)
 	onOffline   func(ctx context.Context, deviceID string)
 
 	now func() time.Time
@@ -97,6 +107,7 @@ func NewHub(opts HubOptions) *Hub {
 		sweepInterval: interval,
 		onOnline:      opts.OnOnline,
 		onHeartbeat:   opts.OnHeartbeat,
+		onCaps:        opts.OnCapabilities,
 		onOffline:     opts.OnOffline,
 		now:           time.Now,
 		conns:         make(map[string]Connection),
@@ -226,6 +237,29 @@ func (h *Hub) Beat(deviceID string, load json.RawMessage, capsHash string, proto
 	}
 	h.call(func(ctx context.Context, id string) {
 		h.onHeartbeat(ctx, id, h.now().UnixMilli(), load, capsHash, proto)
+	}, deviceID)
+}
+
+// BeatWithCaps 记录心跳并落库，同时把端侧 hello 上报的**全量清单**落到能力投影。
+//
+// 为什么新增而不是扩 Beat 签名：Beat 被 gateway 的 ping 分支与本包测试直接调用，
+// 扩签名会把「ping 帧没有清单」这个事实伪装成「传 nil 即可」的可选参数。
+// 单独命名让调用点一眼看出「这次是有清单的」。
+//
+// 落库路径复用 Capabilities().Replace（全量覆盖），与投影语义一致；
+// onCaps 为 nil（未接线/测试装配）时静默跳过，不影响心跳本身。
+func (h *Hub) BeatWithCaps(deviceID string, load json.RawMessage, capsHash string, proto int,
+	caps []model.Capability,
+) {
+	h.Beat(deviceID, load, capsHash, proto)
+	if h.onCaps == nil || len(caps) == 0 {
+		// len(caps)==0：端侧显式上报空清单 vs 根本没有该字段，协议层无法区分
+		// （json 标签是 omitempty）。此处按「未上报」处理 —— 宁可投影保持旧值，
+		// 也不要在一次省略字段的 hello 上把用户已装清单清空。
+		return
+	}
+	h.call(func(ctx context.Context, id string) {
+		h.onCaps(ctx, id, caps)
 	}, deviceID)
 }
 

@@ -291,10 +291,11 @@ textarea, input, textarea:focus, textarea:focus-visible, input:focus, input:focu
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
-  margin: 10px 0;
-  border-radius: 8px;
-  overflow: hidden;
-  border: 1px solid var(--edge);
+  /* 边框与圆角统一交给外层 .md-table-wrap：border-collapse:collapse 的 table
+     不接受自身 border-radius / overflow 裁剪（浏览器会按矩形裁），
+     历史上把圆角写在这里等于没写。 */
+  margin: 0;
+  border: 0;
 }
 .md th {
   background: var(--panel2);
@@ -312,6 +313,82 @@ textarea, input, textarea:focus, textarea:focus-visible, input:focus, input:focu
 }
 .md tr:hover td {
   background: var(--panel2);
+}
+/* 表格外框容器：承担圆角、边框、横向滚动与 12px 间距令牌。
+   为什么不在 .md table 上做这些：
+   - border-collapse:collapse 的 table 会忽略自身 border-radius（按矩形裁剪）；
+   - table 自身 overflow:hidden 对溢出内容无效，窄屏会被撑破气泡。
+   因此统一由本容器裁剪（overflow-x:auto 同时提供滚动与裁剪语义）。 */
+.md-table-wrap {
+  margin: 12px 0;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  -webkit-overflow-scrolling: touch;
+}
+.md-table-wrap > table {
+  margin: 0;
+}
+/* 分隔线 */
+.md hr {
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--edge);
+}
+/* 标题补到 h6（解析器已产出真实 h5/h6 标签，缺样式会回落到浏览器默认字号） */
+.md h5 {
+  font-size: 13px;
+  margin: 12px 0 6px;
+}
+.md h6 {
+  font-size: 12.5px;
+  margin: 12px 0 6px;
+  color: var(--inkdim);
+}
+.md h5, .md h6 {
+  color: var(--ink);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.4;
+}
+/* 链接：蓝色专属可交互元素，与路径胶囊的 teal 区分开 */
+.md a {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid rgba(var(--ink-rgb), 0.18);
+  transition: border-color 0.15s;
+}
+.md a:hover {
+  border-bottom-color: var(--accent);
+}
+/* 删除线 */
+.md del {
+  color: var(--inkdim);
+  text-decoration: line-through;
+}
+/* 任务列表：去掉圆点，复选框与文字基线对齐。
+   注意 li 内可能还有子列表（嵌套），因此 li 本身不能设 flex —— 否则子列表会并排到右侧。 */
+.md li.md-task {
+  list-style: none;
+  margin-left: -18px; /* 抵消 .md ul 的 padding-left，让复选框与上一级左缘对齐 */
+}
+.md-task-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.md li.md-task > .md-task-label > input[type='checkbox'] {
+  margin: 4px 0 0;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  accent-color: var(--accent);
+  cursor: default;
+}
+/* 嵌套列表：层级之间只留 2px，语义靠缩进而非大段空白 */
+.md li > ul, .md li > ol {
+  margin: 2px 0 4px;
 }
 
 @keyframes pulse-dot {

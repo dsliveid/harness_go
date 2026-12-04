@@ -212,9 +212,14 @@ func TestCreateRunServerWorkspaceUnaffectedByDeviceOffline(t *testing.T) {
 // TestCreateRunUnboundDeviceStillAllowedButNoTools 未绑定设备的会话沿用既有行为（不因 R2 被拦）。
 //
 // 设计边界：R2 只拦「设备离线」这一种在线状态问题。未绑定/设备已删/已解绑
-// 属于归属异常，它们本就由 resolveToolPolicy 判 none（工具全禁），
-// 但**不阻断对话**——强行拦会改变历史会话的可访问性，超出本次需求范围。
-func TestCreateRunUnboundDeviceStillAllowedButNoTools(t *testing.T) {
+// 属于归属异常，它们由 resolveToolPolicy 判 none（工具全禁）——见下方策略断言。
+//
+// 🚨 L1 语义变更（2026-12，勿回退）：归属异常**不再允许继续发起 Run**。
+// 旧行为是「对话照发、工具全禁」，但 RunRequest.ExecutionDeviceID 会被静默填成空串，
+// 一旦策略判定有任何漂移，工具就会落到服务端本地执行（用户实测故障）。
+// 现在改为 fail-closed：归属解析失败 ⇒ 本次 Run 立即以 failed 终态收口 + 返回明确错误，
+// 绝不留下一个「执行面为空 = 允许本地执行」的 Run。
+func TestCreateRunUnboundDeviceFailsClosedWithoutLocalExecution(t *testing.T) {
 	env := newRunAdmissionEnv(t)
 	w := &model.Workspace{
 		ID: "ws-unbound", Name: "未绑定空间", Kind: model.WorkspaceKindDesktop,
@@ -231,14 +236,65 @@ func TestCreateRunUnboundDeviceStillAllowedButNoTools(t *testing.T) {
 		t.Fatalf("创建会话失败: %v", err)
 	}
 
+	// 工具策略仍是 none（能力天花板不变）。
 	policy, reason := env.svc.resolveToolPolicy(env.ctx, sess)
 	if policy != "none" {
 		t.Fatalf("未绑定设备的会话工具策略应为 none，得到 %s（reason=%q）", policy, reason)
 	}
-	// 但对话本身不被 R2 拦截。
-	run, err := env.svc.CreateRun(env.ctx, "sess-unbound", "你好", "fake-model")
-	if err != nil {
-		t.Fatalf("未绑定设备不应阻断对话（仅禁工具），却失败: %v", err)
+	// L1：发起 Run 必须被拒绝（fail-closed），且给出归属错误而非笼统内部错误。
+	_, err := env.svc.CreateRun(env.ctx, "sess-unbound", "你好", "fake-model")
+	if err == nil {
+		t.Fatal("未绑定设备的工作空间必须拒绝发起 Run（不得降级到服务端本地执行）")
 	}
-	env.waitRunDone(t, run.ID)
+	if !errors.Is(err, ErrExecutionHostUnbound) {
+		t.Fatalf("错误应为 ErrExecutionHostUnbound，得到 %v", err)
+	}
+	// Run 必须已被收口为 failed 终态，不能留下孤儿 pending（否则 active-run 永远命中）。
+	assertRunFailedTerminal(t, env, "sess-unbound", "execution_host_unresolved")
+}
+
+// assertRunFailedTerminal 断言归属异常的 Run 已被收口：无未终结 Run 残留，
+// 且主库投影 last_run_status 已是 failed（前端徽标与恢复扫描都靠它）。
+func assertRunFailedTerminal(t *testing.T, env *runAdmissionEnv, sessionID, wantStopReason string) {
+	t.Helper()
+	sdb, err := env.sessions.Acquire(env.ctx, sessionID)
+	if err != nil {
+		t.Fatalf("打开会话库失败: %v", err)
+	}
+	runs, err := sdb.Runs().ListUnfinished(env.ctx)
+	if err != nil {
+		t.Fatalf("列举未终结 Run 失败: %v", err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("归属异常时不得留下未终结 Run（孤儿 pending 会让 active-run 永远命中），实际残留 %d 条", len(runs))
+	}
+	s, err := env.main.Sessions().Get(env.ctx, sessionID)
+	if err != nil {
+		t.Fatalf("读取会话摘要失败: %v", err)
+	}
+	if s.LastRunStatus != model.RunFailed {
+		t.Fatalf("主库投影 last_run_status 应为 %q，得到 %q（stop_reason 期望 %q）",
+			model.RunFailed, s.LastRunStatus, wantStopReason)
+	}
+}
+
+// TestCreateRunDanglingWorkspaceFailsClosed 悬空 workspace_id ⇒ 拒绝发起 + Run 收口为 failed。
+func TestCreateRunDanglingWorkspaceFailsClosed(t *testing.T) {
+	env := newRunAdmissionEnv(t)
+	sess := &model.Session{
+		ID: "sess-dangling", Title: "悬空会话",
+		WorkspaceID: "ws-gone", AccessMode: "full", ModelRef: "fake-model",
+	}
+	if err := env.main.Sessions().Create(env.ctx, sess); err != nil {
+		t.Fatalf("创建会话失败: %v", err)
+	}
+
+	_, err := env.svc.CreateRun(env.ctx, "sess-dangling", "你好", "fake-model")
+	if err == nil {
+		t.Fatal("悬空 workspace_id 必须拒绝发起 Run（不得降级到服务端本地执行）")
+	}
+	if !errors.Is(err, ErrExecutionHostDangling) {
+		t.Fatalf("错误应为 ErrExecutionHostDangling，得到 %v", err)
+	}
+	assertRunFailedTerminal(t, env, "sess-dangling", "execution_host_unresolved")
 }

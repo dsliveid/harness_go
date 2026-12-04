@@ -130,10 +130,18 @@ func (r *ProjectRepo) Update(ctx context.Context, p *model.Project) error {
 	if p.Pinned {
 		pinnedVal = 1
 	}
+	// workspace_id 自 0014 起纳入整体覆盖（归属可迁移：项目从一台设备搬到另一台）。
+	// 空串一律回落服务端内置空间，与 scanProject 的兜底口径一致 ——
+	// 绝不允许把"有归属项目"写成"无归属项目"，那正是跨端归丢失的成因。
+	workspaceID := p.WorkspaceID
+	if workspaceID == "" {
+		workspaceID = BuiltinWorkspaceServerID
+	}
 	res, err := r.s.conn().ExecContext(ctx,
-		`UPDATE projects SET name=?, default_access_mode=?, pinned=?, constraints=?, plan_mode=?, updated_at=?
+		`UPDATE projects SET name=?, default_access_mode=?, pinned=?, constraints=?, plan_mode=?,
+		                     workspace_id=?, updated_at=?
 		 WHERE id=? AND deleted_at IS NULL`,
-		p.Name, p.DefaultAccessMode, pinnedVal, p.Constraints, p.PlanMode, NowMillis(), p.ID)
+		p.Name, p.DefaultAccessMode, pinnedVal, p.Constraints, p.PlanMode, workspaceID, NowMillis(), p.ID)
 	if err != nil {
 		return fmt.Errorf("store: 更新项目失败: %w", err)
 	}

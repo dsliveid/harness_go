@@ -122,12 +122,36 @@ func wantsDevice(spec toolapi.Spec) bool {
 func (r *Runner) tryDevice(ctx context.Context, spec toolapi.Spec, req agent.ToolRunRequest) (
 	agent.ToolRunResult, bool,
 ) {
+	// 🚨 判定顺序铁律（L3，2026-12 修正）：**先判执行面归属（req.DeviceID），再判工具契约**。
+	//
+	// 历史缺陷（勿回退）：`!wantsDevice(spec)` 的短路发生在 DeviceID 判定之前，于是
+	// 「会话已绑定 device:X，但工具没声明 Executor=device/any」时照样 return false
+	// → 调用方降级到服务端本地执行，即**在错误的机器上跑工具**（用户在桌面端空间里
+	// 让 Agent 探查项目，结果读到的是服务端 CWD 下的 harness-go.exe / data/session.db）。
+	// 这与下方 D7 铁律的注释自相矛盾：注释守住了、代码没守住。
+	deviceID := strings.TrimSpace(req.DeviceID)
+
+	// 情形 A：执行面已绑定具体设备 —— 任何路径都不得降级本地（fail-closed）。
+	if deviceID != "" {
+		if r.devices == nil {
+			// 设备域未装配 ≠ 可以本地执行：装配缺失不能成为执行面失真的理由。
+			return deviceFailure(deviceID, "服务端未接入设备域，无法在设备 "+deviceID+" 上执行"), true
+		}
+		if !wantsDevice(spec) {
+			// 工具契约声明为服务端专属（Executor=server），却被要求在指定设备上执行：
+			// 既不能落到本地（错误机器上执行），也不能悄悄改派端侧（越权执行）。
+			// 返回可读的显式失败，让模型知道重试无用，不再反复调用。
+			return deviceFailure(deviceID,
+				"该工具（"+orDefault(spec.Name, req.ToolName)+"）不支持在设备 "+deviceID+
+					" 上执行（未声明端侧执行能力）"), true
+		}
+		return r.runOnDevice(ctx, spec, req, deviceID)
+	}
+
+	// 情形 B：未绑定设备（服务端内置空间 / 纯对话 / 未接入端侧的部署）——
+	// 保留旧的「自动挑选 + 不可用即静默降级」语义，因为那本来就是正确的执行面。
 	if r.devices == nil || !wantsDevice(spec) {
 		return agent.ToolRunResult{}, false
-	}
-	// 绑定了具体设备：执行面已确定，任何不可用都必须显式失败（不回退、不降级）。
-	if deviceID := strings.TrimSpace(req.DeviceID); deviceID != "" {
-		return r.runOnDevice(ctx, spec, req, deviceID)
 	}
 	// 无在线设备 → 立即降级，不发起派发（不变量 5：绝不让用户等 TTL）
 	if r.devices.Online() <= 0 {
@@ -193,15 +217,24 @@ func (r *Runner) runOnDevice(ctx context.Context, spec toolapi.Spec, req agent.T
 		}
 		// 显式构造而不用 failure()：后者固定标 Executor=server + trusted，
 		// 会让审计误以为「服务端真的执行了」，掩盖执行面归属失败这一事实。
-		return agent.ToolRunResult{
-			Status:      model.ToolError,
-			Error:       "工作空间绑定的设备 " + deviceID + " 当前不可用（" + reason + "），未在服务端本地执行",
-			Executor:    model.ExecutorDevice,
-			DeviceID:    deviceID,
-			SourceTrust: model.TrustUntrusted,
-		}, true
+		return deviceFailure(deviceID, "工作空间绑定的设备 "+deviceID+" 当前不可用（"+reason+"）"), true
 	}
 	return deviceTaskResult(res)
+}
+
+// deviceFailure 构造「执行面归属失败」结果：归属必须标 device + untrusted。
+//
+// 显式构造而不用 failure()：后者固定标 Executor=server + trusted，
+// 会让审计误以为「服务端真的执行了」，掩盖执行面归属失败这一事实。
+// Error 文案统一补「未在服务端本地执行」，让模型明确知道重试/换机都无意义。
+func deviceFailure(deviceID, reason string) agent.ToolRunResult {
+	return agent.ToolRunResult{
+		Status:      model.ToolError,
+		Error:       reason + "，未在服务端本地执行",
+		Executor:    model.ExecutorDevice,
+		DeviceID:    deviceID,
+		SourceTrust: model.TrustUntrusted,
+	}
 }
 
 // deviceTaskResult 把端侧成功结果包装为引擎可消费的工具结果。

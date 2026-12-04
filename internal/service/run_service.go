@@ -58,6 +58,13 @@ type RunServiceOptions struct {
 	// ToolRefs 动态工具注入（优先于静态 Tools）：每轮重新取，
 	// 保证 PATCH /tools/tiers 改档后「下一轮对话生效」。
 	ToolRefs func() []prompt.ToolRef
+	// ToolView 按会话归属设备投影工具视图（需求 2：客户端空间只看到该设备实际
+	// 装了的工具 + 服务端专属工具）。
+	//
+	// 装配契约：ToolView.BaseRefs 应绑定**与本字段同一来源**的全量提供者
+	// （toolRunner.PromptRefs）。为 nil 时退化为「ToolRefs 原样注入」（改造前行为，
+	// 保证既有测试与降级部署零回归）。
+	ToolView *ToolView
 	// ToolSelector 动态工具检索（D-2）：按本轮输入从索引召回 deferred 工具，
 	// 命中者本轮注入全量定义。为 nil 时退化为「deferred 只进索引」（与 D 之前行为一致）。
 	ToolSelector ToolSelector
@@ -108,6 +115,8 @@ type RunService struct {
 	sopFunc   func(wsPath string) []string
 	tools     []prompt.ToolRef
 	toolRefs  func() []prompt.ToolRef
+	// toolView 按会话投影工具视图；nil 表示不投影（ToolRefs 原样注入）。
+	toolView  *ToolView
 	gate      *approval.Gate
 	// toolSelector 动态工具检索（D-2）；nil 表示不做动态检索。
 	toolSelector ToolSelector
@@ -170,6 +179,7 @@ func NewRunService(opts RunServiceOptions) *RunService {
 		sopFunc:        opts.SOPFunc,
 		tools:          opts.Tools,
 		toolRefs:       opts.ToolRefs,
+		toolView:       opts.ToolView,
 		gate:           opts.Gate,
 		toolSelector:   opts.ToolSelector,
 		memory:         opts.Memory,
@@ -227,31 +237,80 @@ func (s *RunService) currentTools() []prompt.ToolRef {
 	return s.tools
 }
 
+// currentToolsFor 返回**该会话**可见的工具定义（工具视图唯一入口的调用点）。
+//
+// 与 currentTools 的分工：
+//   - currentTools 保持「无会话上下文的全量」语义（既有测试与 selectTools 复用）；
+//   - 本方法是 RunRequest.Tools 的唯一来源 —— 必须带上 sess，才能按归属设备投影。
+//
+// 🚨 fail-closed：视图解析失败时返回 nil（零工具），绝不回落全量。回落全量等于
+// 把「不知道这台设备装了什么」变成「随便调什么」，正是需求 2 要消除的行为。
+// 这与 resolveToolPolicy 的 fail-closed 方向一致（两处都宁可少给）。
+//
+// toolView 为 nil（未装配/降级）时退化为 currentTools，保证零回归。
+func (s *RunService) currentToolsFor(ctx context.Context, sess *model.Session) []prompt.ToolRef {
+	if s.toolView == nil {
+		return s.currentTools()
+	}
+	return s.toolView.RefsOrNone(ctx, sess)
+}
+
+// 执行面归属解析的两类**归属异常**（L1 fail-closed）。
+//
+// 历史缺陷（勿回退）：executionDeviceID 曾对这两种情形静默返回空串，而空串在
+// RunRequest.ExecutionDeviceID 的语义是「服务端内置空间，允许本地执行」——
+// 于是「空间查不到（悬空外键）」与「空间没绑设备」都被当成了 ws-server，
+// 工具在服务端宿主机上执行，正是用户实测故障的根因。
+// 现在它们必须显式报错，由调用点把 Run 收口为 failed 终态。
+var (
+	// ErrExecutionHostDangling 会话绑定的 workspace_id 在库中查不到（悬空外键/已删除）。
+	ErrExecutionHostDangling = apperr.New(apperr.CodeConflict,
+		"会话绑定的工作空间不存在（悬空外键），已拒绝降级到服务端本地执行，请重新选择工作空间")
+	// ErrExecutionHostUnbound 非内置工作空间没有归属设备（未绑定设备）。
+	ErrExecutionHostUnbound = apperr.New(apperr.CodeConflict,
+		"会话绑定的工作空间未绑定执行设备，已拒绝降级到服务端本地执行，请先在桌面端绑定该空间")
+)
+
 // executionDeviceID 解析本次 Run 的**执行面归属设备**（D7 执行面归属铁律）。
 //
 // 语义：工具必须落在「会话绑定工作空间所归属的那台设备」上，而不是任意在线设备，
-// 更不是服务端本地。返回空串表示「服务端内置空间」，允许本地执行。
+// 更不是服务端本地。返回空串**仅两种情况合法**：
+//   - 会话未绑定工作空间（协议 §3.3「无执行面」纯对话）；
+//   - 内置服务端空间 ws-server（执行面就是服务端本地）。
+//
+// 🚨 其余任何「解析不出来」的情形一律返回明确错误（fail-closed），绝不静默返回空串：
+// 空串会被下游当成 ws-server → 工具在服务端本地执行 → 错误执行而非功能缺失。
+// 这与 resolveToolPolicy 的判定必须同源：一个拒绝工具、另一个却把请求派到本地，
+// 两者不对称就是本轮故障的成因。
 //
 // 为什么必须逐层透传而不是让派发器自己挑：`Dispatcher.candidates` 在未指定
 // DeviceID 时会退化为「全部在线设备按 ID 排序取首个」——会话绑的是手机 A，
 // 写文件却可能落到桌面端 B 上。这是错误执行而非功能缺失。
-func (s *RunService) executionDeviceID(ctx context.Context, sess *model.Session) string {
+func (s *RunService) executionDeviceID(ctx context.Context, sess *model.Session) (string, error) {
 	if s == nil || s.main == nil || sess == nil {
-		return ""
+		// 装配期防御（非业务场景）：保持既有「空 + nil」语义，不引入新的失败面。
+		return "", nil
 	}
 	wsID := strings.TrimSpace(sess.WorkspaceID)
 	if wsID == "" {
-		return ""
+		// 纯对话会话（无 workspace_id）：协议 §3.3「无执行面」，空串是正确语义。
+		return "", nil
 	}
 	ws, err := s.main.Workspaces().Get(ctx, wsID)
 	if err != nil {
-		return ""
+		// 悬空外键：不得当成服务端空间（否则工具落到服务端本地执行）。
+		return "", ErrExecutionHostDangling
 	}
-	// 内置服务端空间：执行面就是服务端本地。
+	// 内置服务端空间：执行面就是服务端本地（唯一合法的空串来源）。
 	if ws.ID == store.BuiltinWorkspaceServerID {
-		return ""
+		return "", nil
 	}
-	return strings.TrimSpace(ws.DeviceID)
+	deviceID := strings.TrimSpace(ws.DeviceID)
+	if deviceID == "" {
+		// 非内置空间却没有归属设备：归属异常，不得本地执行。
+		return "", ErrExecutionHostUnbound
+	}
+	return deviceID, nil
 }
 
 // resolveToolPolicy 判定该会话的**工具能力策略**——工作空间能力天花板的唯一裁决入口。
@@ -404,6 +463,17 @@ func (s *RunService) selectTools(ctx context.Context, userInput string) []string
 		return nil
 	}
 	return s.toolSelector.SelectForPrompt(ctx, userInput, s.currentTools())
+}
+
+// selectToolsFor 按会话可见集做动态检索（与 currentToolsFor 同源）。
+//
+// 为什么必须同源：检索器若仍以「全量」为索引，会把本会话压根不可见的 deferred
+// 工具提升进本轮注入 —— 等于绕过工具视图（显示层过滤了、检索层又塞回来）。
+func (s *RunService) selectToolsFor(ctx context.Context, userInput string, sess *model.Session) []string {
+	if s.toolSelector == nil {
+		return nil
+	}
+	return s.toolSelector.SelectForPrompt(ctx, userInput, s.currentToolsFor(ctx, sess))
 }
 
 // recallMemory 记忆召回（D-3）。失败返回空块并继续（不阻断对话），
@@ -563,8 +633,15 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 	// ⑤ 异步执行：脱离 HTTP 请求 ctx（否则请求一结束 Run 就被取消）
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	// 执行面归属（D7）提前解析：既用于注册反向索引（R3），也用于装配 RunRequest。
-	// 空串 = 服务端内置空间（ws-server），允许本地执行。
-	execDeviceID := s.executionDeviceID(ctx, sess)
+	// 空串（仅「无 workspace_id 纯对话」与「内置 ws-server」两种合法情形）= 服务端本地执行。
+	//
+	// 🚨 L1 fail-closed：解析失败（悬空外键 / 非内置空间未绑设备）必须让本次 Run
+	// 以 failed 终态立即收口，绝不继续装配一个 ExecutionDeviceID 为空的 RunRequest
+	// ——那等于把归属异常静默降级成「服务端本地执行」，正是本轮故障的病根。
+	execDeviceID, hostErr := s.executionDeviceID(ctx, sess)
+	if hostErr != nil {
+		return nil, s.failRunByExecutionHost(ctx, sessionID, run.ID, cancel, hostErr)
+	}
 	s.registerCancelForDevice(run.ID, execDeviceID, cancel)
 
 	system := s.systemBase
@@ -587,21 +664,25 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 	// 零工具策略下不注入任何工具（让模型根本看不到），且引擎侧做兜底短路拒绝。
 	toolPolicy, policyReason := s.resolveToolPolicy(ctx, sess)
 	req := agent.RunRequest{
-		RunID:           run.ID,
-		SessionID:       sessionID,
-		UserInput:       userInput,
-		ModelRef:        modelRef,
-		AccessMode:      approval.AccessMode(normalizeAccessMode(sess.AccessMode)),
-		SystemBase:      system,
-		SOP:             s.currentSOP(sess.ProjectDir),
+		RunID:      run.ID,
+		SessionID:  sessionID,
+		UserInput:  userInput,
+		ModelRef:   modelRef,
+		AccessMode: approval.AccessMode(normalizeAccessMode(sess.AccessMode)),
+		SystemBase: system,
+		SOP:        s.currentSOP(sess.ProjectDir),
 		// 项目约束摘要：从会话工作区的 .harness/memory/ 读取大盘与规约。
 		//
 		// 改造前这里硬编码空串，导致 prompt 里「## 项目约束」的渲染逻辑
 		// 永远不执行（死分支）。记忆有两条互补通道，这里是"始终该知道的背景"，
 		// 与 memory.Store 的"按相关性召回的命中"是不同用途，不能互相替代。
 		ProjectSummary:  sop.LoadProjectSummary(sess.ProjectDir),
-		Tools:           s.filterTools(s.currentTools(), toolPolicy),
-		ActiveTools:     s.selectTools(ctx, userInput),
+		// 🔴 工具视图唯一入口（需求 2）：注入列表必须按**会话归属设备**投影，
+		// 而不是无条件取全局注册表（旧的 s.currentTools() 会在这个桌面端空间里
+		// 显示服务端 registry 的全部工具）。失败返回 nil → 零工具（fail-closed）。
+		Tools:           s.filterTools(s.currentToolsFor(ctx, sess), toolPolicy),
+		// 动态检索同样以「本会话可见集」为索引，防止把不可见的 deferred 工具提上来。
+		ActiveTools:     s.selectToolsFor(ctx, userInput, sess),
 		MemoryCore:      memCore,
 		MemoryTail:      memTail,
 		LeaseHolder:     deviceID, // C-6：空串 = 服务端本地执行面
@@ -628,6 +709,60 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 	}()
 
 	return run, nil
+}
+
+// failRunByExecutionHost 把「执行面归属解析失败」的 Run 立即收口为 failed 终态。
+//
+// 为什么必须由服务层自己收口：归属解析发生在**装配 RunRequest 之前**（引擎尚未被调用），
+// 此时 Run 已建库（pending）、用户消息已落库。若只 return err 而不迁移终态，库里会留下
+// 一条孤儿 pending Run —— 前端 /active-run 永远命中它、会话列表「运行中」徽标永久粘住、
+// 且下一次发送会被误判为并发。这与 StopRun 的同步幂等收口同源同口径。
+//
+// 记账一律脱离请求 ctx：客户端断开 / 请求超时也绝不能让「Run 已失败」这个事实丢失。
+func (s *RunService) failRunByExecutionHost(ctx context.Context, sessionID, runID string, cancel context.CancelFunc, cause error) error {
+	if cancel != nil {
+		cancel()
+	}
+	dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer dcancel()
+
+	// 错误码：沿用 apperr 的对外稳定码（归属类异常统一 conflict → 409），
+	// 具体原因由文案区分（悬空外键 / 未绑定设备），前端不需要再猜。
+	errCode, errMsg := "execution_host_unresolved", cause.Error()
+	var appErr *apperr.Error
+	if errors.As(cause, &appErr) {
+		errCode, errMsg = string(appErr.Code), appErr.Message
+	}
+	const stopReason = "execution_host_unresolved"
+
+	if s.sessions != nil {
+		if sdb, err := s.sessions.Acquire(dctx, sessionID); err == nil {
+			_ = sdb.Runs().Transition(dctx, runID, model.RunFailed, stopReason, errCode, errMsg)
+			// 未完成工具事件收口（本路径通常为零条，幂等无害）
+			_, _ = sdb.ToolEvents().FailOpenByRun(dctx, runID, errMsg)
+		}
+	}
+	// 主库投影跟随真相（展示项，失败不阻断收口）
+	if s.main != nil {
+		_ = s.main.Sessions().AddTokensAndStatus(dctx, sessionID, 0, model.RunFailed)
+	}
+	// 会话列表实时同步「不再运行中」
+	if s.changes != nil {
+		s.changes.PublishSessionStatusChanged(sessionID)
+	}
+	// 终态事件：前端据 stop_reason/error_message 走既有单点收口 settleRun 展示原因，
+	// 不必等 active-run 轮询（与 publishNoModelCompleted 同口径）。
+	if s.events != nil {
+		_, _ = s.events.Publish(runID, events.TypeRunStatus, map[string]any{
+			"status":        string(model.RunFailed),
+			"session_id":    sessionID,
+			"stop_reason":   stopReason,
+			"error_code":    errCode,
+			"error_message": errMsg,
+		})
+		s.events.CloseRun(runID)
+	}
+	return cause
 }
 
 // publishNoModelCompleted 为「未选择模型」的 Run 发布终态事件并关闭事件源。

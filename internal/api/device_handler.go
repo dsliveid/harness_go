@@ -323,7 +323,10 @@ func (h *handlers) setDevicePlugins(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	keys, err := h.d.Devices.SetPluginKeys(r.Context(), r.PathValue("did"), req.Keys)
+	// 走 ReplacePluginKeys（全量覆盖）而不是 SetPluginKeys（增量合并）：
+	// 端点契约就是「整份清单覆盖」，客户端安装/卸载都算好新清单后整份 PUT。
+	// 若这里误用合并语义，卸载操作永远删不掉项（P0 投影修复 D-A 的对照面）。
+	keys, err := h.d.Devices.ReplacePluginKeys(r.Context(), r.PathValue("did"), req.Keys)
 	if err != nil {
 		writeError(w, r, err)
 		return

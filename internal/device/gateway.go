@@ -318,7 +318,11 @@ func (g *Gateway) handleFrame(c *Conn, env Envelope) (fatal bool, err error) {
 		if vErr := CompatibleVersion(h.ProtocolVersion); vErr != nil {
 			return true, vErr
 		}
-		g.hub.Beat(c.DeviceID(), nil, h.CapabilitiesHash, h.ProtocolVersion)
+		// 落库：心跳字段 + 端侧 hello 携带的**全量**已装清单（P0 投影修复）。
+		// 之前这里只取 CapabilitiesHash、整份丢弃 Capabilities，导致运行期安装变化
+		// 无法经握手同步到服务端投影。清单落库走 Hub 的 OnCapabilities 回调 → service
+		// 的 Capabilities().Replace（全量覆盖，与投影语义一致）。
+		g.hub.BeatWithCaps(c.DeviceID(), nil, h.CapabilitiesHash, h.ProtocolVersion, h.Capabilities)
 		c.Send(MustEnvelope(MsgWelcome, env.ID, WelcomePayload{
 			DeviceID:        c.DeviceID(),
 			ServerTime:      g.now().UnixMilli(),

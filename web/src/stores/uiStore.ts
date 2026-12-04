@@ -14,6 +14,8 @@ interface UIState {
   scheduledOpen: boolean
   /** 插件市场弹窗 */
   pluginsOpen: boolean
+  /** 制品管理弹窗（工具分发发布侧：可发布制品目录 + 设备差量 + 下载） */
+  artifactsOpen: boolean
   settingsOpen: boolean
   advancedOpen: boolean
   advancedTab: 'workspace' | 'archive' | 'data' | 'theme'
@@ -39,6 +41,8 @@ interface UIState {
   setBreakpoint: (b: Breakpoint) => void
   setScheduled: (open: boolean) => void
   setPlugins: (open: boolean) => void
+  /** 制品管理弹窗开合 */
+  setArtifacts: (open: boolean) => void
   setSidebar: (v: boolean) => void
   setAdvanced: (open: boolean, tab?: UIState['advancedTab']) => void
   setSettings: (open: boolean, tab?: UIState['settingsTab']) => void
@@ -68,6 +72,7 @@ export const useUI = create<UIState>((set, get) => ({
   sidebarOpen: true,
   scheduledOpen: false,
   pluginsOpen: false,
+  artifactsOpen: false,
   settingsOpen: false,
   advancedOpen: false,
   advancedTab: 'workspace',
@@ -82,6 +87,7 @@ export const useUI = create<UIState>((set, get) => ({
   setBreakpoint: (breakpoint) => set({ breakpoint }),
   setScheduled: (scheduledOpen) => set({ scheduledOpen }),
   setPlugins: (pluginsOpen) => set({ pluginsOpen }),
+  setArtifacts: (artifactsOpen) => set({ artifactsOpen }),
   setSidebar: (sidebarOpen) => set({ sidebarOpen }),
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setAdvanced: (advancedOpen, advancedTab) =>

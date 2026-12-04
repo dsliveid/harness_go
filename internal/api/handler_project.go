@@ -26,6 +26,14 @@ type createProjectReq struct {
 	Path string `json:"path"`
 	// DefaultAccessMode 可选：新会话继承的默认控制权限（confirm | full），留空回落 confirm。
 	DefaultAccessMode string `json:"default_access_mode"`
+	// WorkspaceID 可选：项目归属的工作空间（执行面）。
+	//
+	// 留空 = 服务端内置空间（ws-server），与 0009 迁移回填口径一致，旧客户端行为不变；
+	// 非空必须对应真实存在的工作空间，否则 400。
+	//
+	// 🚨 这个字段必须由**服务端权威落库**：此前归属只存在于前端 localStorage，
+	// 换个浏览器（另一份 localStorage）就丢失，界面表现为「项目全跑到服务端去了」。
+	WorkspaceID string `json:"workspace_id"`
 }
 
 // listProjects 项目列表。
@@ -71,7 +79,7 @@ func (h *handlers) createProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	p, err := h.d.Projects.Create(r.Context(), req.Name, req.Path, req.DefaultAccessMode)
+	p, err := h.d.Projects.Create(r.Context(), req.Name, req.Path, req.DefaultAccessMode, req.WorkspaceID)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -111,6 +119,8 @@ type updateProjectReq struct {
 	Constraints *string `json:"constraints"`
 	// PlanMode 规划与执行策略：standard | always_plan | always_proceed（0014 起落库）。
 	PlanMode *string `json:"plan_mode"`
+	// WorkspaceID 迁移项目归属的工作空间（nil = 不改；空串 = 迁回服务端内置空间）。
+	WorkspaceID *string `json:"workspace_id"`
 }
 
 // updateProject 更新项目标量设置（名称 / 默认控制权限 / 置顶 / 约束 / 规划模式）。
@@ -138,6 +148,7 @@ func (h *handlers) updateProject(w http.ResponseWriter, r *http.Request) {
 		Pinned:            req.Pinned,
 		Constraints:       req.Constraints,
 		PlanMode:          req.PlanMode,
+		WorkspaceID:       req.WorkspaceID,
 	}); err != nil {
 		writeError(w, r, err)
 		return

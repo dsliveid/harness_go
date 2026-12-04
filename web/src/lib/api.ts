@@ -19,6 +19,8 @@ import { extractFileDiff, extractResultContent } from './toolDiff'
 import {
   API_PATHS,
   type ActiveRunDTO,
+  type ArtifactDownloadDTO,
+  type ArtifactsResponseDTO,
   type ChangePasswordRequest,
   type CreateDevicePairCodeRequest,
   type CreateRunResponse,
@@ -239,11 +241,17 @@ export interface CreateSessionInput {
 
 /* ---- 项目级治理（阶段七）：入参类型（字段全部可选/最小必要，real 分支只发送存在的字段） ---- */
 
-/** 新建项目入参（对应 POST /projects body: {name,path,default_access_mode}） */
+/** 新建项目入参（对应 POST /projects body: {name,path,default_access_mode,workspace_id}） */
 export interface CreateProjectInput {
   name: string
   path: string
   defaultAccessMode?: AccessMode
+  /**
+   * 归属工作空间（执行面）ID —— 必须随创建一并上报，由服务端权威落库。
+   * 留空 = 服务端内置空间（ws-server）。不回传就会退化成「只在本地 localStorage 记归属」，
+   * 换个浏览器归属即丢（表现为项目全部显示在「服务端」分组下）。
+   */
+  workspaceId?: string
 }
 
 /** 更新项目入参（对应 PATCH /projects/{id}）—— 未提供的字段不发送，避免覆盖成空值 */
@@ -254,6 +262,8 @@ export interface UpdateProjectInput {
   /** 项目约束正文；**显式传空串 = 清空**（服务端用指针区分「未传」与「置空」） */
   constraints?: string
   planMode?: PlanMode
+  /** 迁移项目归属空间；**显式传空串 = 迁回服务端内置空间**（服务端用指针区分「未传」与「置空」） */
+  workspaceId?: string
 }
 
 /** 新增/更新关联项目入参（对应 POST|PATCH /projects/{pid}/links） */
@@ -600,6 +610,30 @@ export interface ApiClient {
   backupData(): Promise<DownloadResult>
   /** 从备份 zip 恢复（POST /data/restore，multipart 上传） */
   restoreData(file: File): Promise<RestoreResult>
+
+  // ---- 工具分发 P1 发布侧：可发布制品目录（router.go:261-262） ----
+  /**
+   * 列出可发布制品（GET /artifacts?kind=&device_id=）。
+   *
+   * device_id 为空 → 纯目录，`checked=false`（不做任何差量猜测）；
+   * device_id 非空 → 服务端按该设备已装投影标注 action/reason（install/upgrade/skip/blocked）。
+   * 设备不存在 → 404 device.not_found，**绝不**降级成「无动作的全量列表」。
+   */
+  listArtifacts(params?: { kind?: string; deviceId?: string }): Promise<ArtifactsResponseDTO>
+  /**
+   * 取制品下载描述（GET /artifacts/{id}/download）。
+   *
+   * ⚠️ 本轮服务端返回 `placeholder=true` 的**占位地址**（真实制品存储未接入），
+   * 调用方必须读 placeholder 提示「暂不可下载」，不得直接当可用 URL 使用。
+   */
+  getArtifactDownload(id: string): Promise<ArtifactDownloadDTO>
+  /**
+   * 按服务端给出的**相对路径**下载二进制并触发浏览器保存（placeholder 为 false 时使用）。
+   *
+   * 不在此拼接任何主机/端口：`requestBlob` 内部对相对路径补 `location.origin`，
+   * 与服务端「不拼绝对地址」的约定一致（反代域名由浏览器自己决定）。
+   */
+  downloadArtifactFromUrl(url: string, fallbackName: string): Promise<DownloadResult>
 }
 
 /* ============ HTTP 基础设施 ============ */
@@ -789,6 +823,9 @@ export function toUiProject(p: ApiProject): Project {
     defaultAccessMode: toAccessMode(p.default_access_mode),
     constraints: p.constraints ?? '',
     planMode: toPlanMode(p.plan_mode),
+    // 归属工作空间：服务端权威字段，空则留 undefined 由上层按内置空间兜底
+    // （绝不在映射层臆造 ws-server，避免与服务端分组口径写死两处）。
+    workspaceId: p.workspace_id || undefined,
   }
 }
 
@@ -1391,6 +1428,8 @@ export const realApi: ApiClient = {
   async createProject(input) {
     const body: Record<string, unknown> = { name: input.name, path: input.path }
     if (input.defaultAccessMode) body.default_access_mode = input.defaultAccessMode
+    // 归属空间必须上报给服务端落库：这是「项目跑到服务端去」的根治点。
+    if (input.workspaceId) body.workspace_id = input.workspaceId
     const p = await request<ApiProject>(API_PATHS.projects, {
       method: 'POST',
       headers: authHeaders(),
@@ -1407,6 +1446,7 @@ export const realApi: ApiClient = {
     // 🚨 constraints 传空串是有意义的「清空约束」，必须照发（服务端用指针区分未传/置空）
     if (patch.constraints !== undefined) body.constraints = patch.constraints
     if (patch.planMode !== undefined) body.plan_mode = patch.planMode
+    if (patch.workspaceId !== undefined) body.workspace_id = patch.workspaceId
     await request<void>(API_PATHS.project(id), {
       method: 'PATCH',
       headers: authHeaders(),
@@ -2022,6 +2062,27 @@ export const realApi: ApiClient = {
   },
   async backupData() {
     const res = await requestBlob(API_PATHS.dataBackup, { method: 'GET' }, 'harness-backup.zip')
+    triggerDownload(res.blob, res.filename)
+    return res
+  },
+
+  // ---- 工具分发 P1 发布侧：可发布制品目录 ----
+  // 与上面的 downloadArtifact（CAS 二进制流）是**两条不同的链路**，见 artifact_handler.go 文件头。
+  async listArtifacts(params) {
+    const q = new URLSearchParams()
+    if (params?.kind) q.set('kind', params.kind)
+    if (params?.deviceId) q.set('device_id', params.deviceId)
+    const path = q.toString() ? `${API_PATHS.artifacts}?${q}` : API_PATHS.artifacts
+    const res = await request<ArtifactsResponseDTO>(path, { headers: authHeaders() })
+    // items 兜底成空数组只为渲染安全；checked/device_id 原样透传，
+    // 「是否有差量结论」由 checked / action_known 决定，绝不在此编造。
+    return { ...res, items: res.items ?? [] }
+  },
+  async getArtifactDownload(id) {
+    return request<ArtifactDownloadDTO>(API_PATHS.artifactDownloadUrl(id), { headers: authHeaders() })
+  },
+  async downloadArtifactFromUrl(url, fallbackName) {
+    const res = await requestBlob(url, { method: 'GET' }, fallbackName)
     triggerDownload(res.blob, res.filename)
     return res
   },

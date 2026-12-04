@@ -25,12 +25,13 @@ import (
 	"harness-go/internal/model"
 )
 
-// stepOutcome 单步结论（用于最终 PASS/FAIL 汇总）。
+// stepOutcome 单步结论（用于最终 PASS/FAIL/DEGRADED/SKIP 汇总）。
 type stepOutcome struct {
-	Name    string
-	OK      bool
-	Skipped bool
-	Detail  string
+	Name     string
+	OK       bool
+	Skipped  bool
+	Degraded bool
+	Detail   string
 }
 
 func main() {
@@ -47,11 +48,21 @@ func run(args []string) int {
 		"full=跑到任务派发与回执；pair-only=只跑到配对+WS 握手+心跳；"+
 			"runner=拉起真实桌面端二进制做两端真实对撞（R1~R5；单包形态下调起 hd-host.exe 并自动注入 --runner）")
 	external := fs.Bool("external", false,
-		"连已启动的服务端（true）还是进程内自起（false，默认）。外部模式无派发端点，仅跑到心跳")
+		"连已启动的服务端（true）还是进程内自起（false，默认）。两种模式都会走 HTTP 派发；"+
+			"仅当服务端是旧版本（404/501）时才降级为进程内 Dispatch")
+	forceInproc := fs.Bool("force-inproc", false,
+		"强制 [6] 步走进程内 Dispatcher.Dispatch 而非 HTTP（对照 / 自检降级路径；"+
+			"需要自包含服务端，不可与 -external 同用）")
 	runnerBin := fs.String("runner-bin", "",
 		"runner 模式下的 hd-host 可执行文件路径（单包分发后不再有 hd-runner.exe）："+
 			"空=自动探测 ../harness_desktop/target/{debug,release}/hd-host[.exe]，"+
 			"启动时脚本会自动追加 --runner 让它以端侧身份运行")
+	runnerBackend := fs.String("runner-backend", "host",
+		"runner 模式选哪种端侧实现：host=hd-host --runner（默认，令牌走 stdin）；"+
+			"cli=hd-cli 无窗口长驻（令牌走 --token-file，见 README §4.5）")
+	cliBin := fs.String("cli-bin", "",
+		"hd-cli 可执行文件路径（设了本项或 -runner-backend=cli 即启用 hd-cli 端侧模式）："+
+			"空=按 HD_CLI_BIN → ../harness_desktop/target/{debug,release}/hd-cli[.exe] 探测")
 	runnerNoDev := fs.Bool("runner-no-dev", false,
 		"runner 模式不给二进制传 --dev（默认传，因为本地自包含服务端是 ws:// 明文）")
 	dataDir := fs.String("data-dir", "", "自包含模式的数据目录（空=系统临时目录，退出即删）")
@@ -65,6 +76,17 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "❌ -mode 只能是 full / pair-only / runner，当前 %q\n", *mode)
 		return 2
 	}
+	if *runnerBackend != backendHost && *runnerBackend != backendCLI {
+		fmt.Fprintf(os.Stderr, "❌ -runner-backend 只能是 %s / %s，当前 %q\n",
+			backendHost, backendCLI, *runnerBackend)
+		return 2
+	}
+	if *mode != "runner" && (strings.TrimSpace(*cliBin) != "" || *runnerBackend == backendCLI) {
+		// 静默忽略会让「加了 -cli-bin 却还是跑脚本端侧」变成一个查不出原因的行为差异。
+		fmt.Fprintf(os.Stderr,
+			"❌ -cli-bin / -runner-backend=cli 只对 -mode runner 生效，当前 -mode=%q\n", *mode)
+		return 2
+	}
 	if *mode == "runner" && *external {
 		// 外部模式下拿不到 h.Hub / h.Dispatch（那是进程内装配才有的），
 		// 而 runner 模式的核心断言恰恰是「服务端在线表 + 进程内派发」，
@@ -74,12 +96,22 @@ func run(args []string) int {
 				"runner 模式需要读取进程内 Hub 在线表并直接调用 Dispatcher")
 		return 2
 	}
+	if *forceInproc && *external {
+		// 外部模式没有进程内派发器可降级，-force-inproc 无从生效。
+		fmt.Fprintln(os.Stderr,
+			"❌ -force-inproc 必须配合自包含服务端（不能与 -external 同用）："+
+				"外部模式拿不到进程内 Dispatcher")
+		return 2
+	}
 
 	// Ctrl+C 也能干净退出（临时库/临时目录必须被清理）
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	cli := &http.Client{Timeout: 15 * time.Second}
+	cli := &http.Client{Timeout: 30 * time.Second}
+	// 30s 而非 15s 的原因：调试派发端点会**阻塞到端侧回执终态**（timeout_s 可到 15s），
+	// 若客户端超时与之相等，就会偶发先被 client 掐断（报 context deadline exceeded），
+	// 掩盖真正的派发结论。其余请求都在秒级，放宽不影响任何断言。
 
 	fmt.Println("========================================")
 	fmt.Println(" 服务端 ↔ 桌面端 设备协同联调（device-e2e）")
@@ -102,7 +134,7 @@ func run(args []string) int {
 			return 1
 		}
 		fmt.Println("  ✓ /healthz 探活通过")
-		fmt.Println("  ⚠ 外部模式没有 HTTP 派发端点，任务派发/回执步骤自动跳过（SKIP）")
+		fmt.Println("  ℹ 派发段将优先走 HTTP POST /api/v1/devices/tasks（若服务端为旧版本则降级进程内，但外部模式无可降级 → SKIP）")
 	} else {
 		fmt.Println("▶ 目标：进程内自包含服务端（真实 Router + 真实 Gateway + 真实 Dispatcher + 临时 sqlite）")
 		if *dataDir != "" {
@@ -129,9 +161,11 @@ func run(args []string) int {
 	}
 
 	r := &runner{outcomes: make([]stepOutcome, 0, 16), verbose: *verbose}
-	r.runAll(ctx, cli, target, *user, *password, *mode, *external, harness, runnerFlags{
-		BinPath: *runnerBin,
-		Dev:     !*runnerNoDev,
+	r.runAll(ctx, cli, target, *user, *password, *mode, *external, *forceInproc, harness, runnerFlags{
+		BinPath:    *runnerBin,
+		CliBinPath: *cliBin,
+		Backend:    *runnerBackend,
+		Dev:        !*runnerNoDev,
 	})
 	return r.summary()
 }
@@ -157,22 +191,33 @@ func (r *runner) skip(name, detail string) {
 	fmt.Printf("  ⏭  %s —— SKIP：%s\n", name, detail)
 }
 
-// summary 打印 PASS/FAIL 汇总并返回进程退出码。
+// degraded 记一条「通过但未覆盖目标能力」的结论（进度内 Dispatch 降级路径）。
+//
+// 为什么不合并进 pass：DEGRADED 必须在汇总里单列。否则「HTTP 派发到底通没通」
+// 这件事会被一条绿色的 PASS 掩盖 —— 那正是本脚本改造前最大的盲区。
+func (r *runner) degraded(name, detail string) {
+	r.outcomes = append(r.outcomes, stepOutcome{Name: name, OK: true, Degraded: true, Detail: detail})
+	fmt.Printf("  ⚠️  %s —— DEGRADED：%s\n", name, detail)
+}
+
+// summary 打印 PASS/DEGRADED/FAIL/SKIP 汇总并返回进程退出码。
 func (r *runner) summary() int {
-	failed, skipped, passed := 0, 0, 0
+	failed, skipped, passed, degraded := 0, 0, 0, 0
 	for _, o := range r.outcomes {
 		switch {
 		case o.Skipped:
 			skipped++
-		case o.OK:
-			passed++
-		default:
+		case !o.OK:
 			failed++
+		case o.Degraded:
+			degraded++
+		default:
+			passed++
 		}
 	}
 	fmt.Println()
 	fmt.Println("----------------------------------------")
-	fmt.Printf("汇总：PASS %d / FAIL %d / SKIP %d\n", passed, failed, skipped)
+	fmt.Printf("汇总：PASS %d / DEGRADED %d / FAIL %d / SKIP %d\n", passed, degraded, failed, skipped)
 	if failed > 0 {
 		fmt.Println("结论：FAIL ❌")
 		fmt.Println("下列步骤失败：")
@@ -183,11 +228,25 @@ func (r *runner) summary() int {
 		}
 		return 1
 	}
+	if degraded > 0 {
+		// DEGRADED 不是失败，但必须点明「哪条通道没被覆盖」，否则读者会把退出码 0
+		// 误当成「HTTP 派发端点已验证」。
+		fmt.Println("提示：存在 DEGRADED 步骤，下列能力**未**被本次运行覆盖：")
+		for _, o := range r.outcomes {
+			if o.OK && o.Degraded {
+				fmt.Printf("  - %s：%s\n", o.Name, o.Detail)
+			}
+		}
+	}
 	if skipped > 0 {
 		// 全 PASS 但有 SKIP 时，必须显式声明「哪些能力没被本次运行覆盖」，
 		// 否则读者会把「退出码 0」误当成「全链已验证」。
 		fmt.Println("提示：存在 SKIP 步骤，本次运行**未**覆盖上述能力（详见上方 ⏭ 行）")
 		fmt.Println("结论：PASS（部分能力 SKIPPED）✅ 已执行的步骤全部通过")
+		return 0
+	}
+	if degraded > 0 {
+		fmt.Println("结论：PASS（部分步骤 DEGRADED）✅ 已执行的步骤全部通过，但派发未走 HTTP")
 		return 0
 	}
 	fmt.Println("结论：PASS ✅ 设备协同主链（配对 → WS → 心跳 → 派发 → 回执）全部通过")
@@ -201,7 +260,7 @@ func (r *runner) summary() int {
 // 脚本只做服务端视角断言。
 // 这样两种模式共享同一份前置代码，避免出现「两套配对逻辑各写一遍然后悄悄漂移」。
 func (r *runner) runAll(ctx context.Context, cli *http.Client, baseURL, user, password, mode string,
-	external bool, harness *harnessServer, flags runnerFlags) {
+	external, forceInproc bool, harness *harnessServer, flags runnerFlags) {
 
 	// ---------- 前置：登录拿用户令牌（管理端接口的凭据） ----------
 	fmt.Println("\n[0] 登录拿用户令牌")
@@ -335,6 +394,14 @@ func (r *runner) runAll(ctx context.Context, cli *http.Client, baseURL, user, pa
 			r.skip("真实 Runner 二进制", "runner 模式需要进程内服务端（Hub/Dispatcher），当前无自包含装配")
 			return
 		}
+		// 端侧实现分支：hd-cli（令牌走 --token-file、不读 stdin）与 hd-host --runner
+		// （令牌走 stdin）的通信契约根本不同，必须在进入 R1~R5 之前分叉。
+		// 这里刻意不改 runRunnerMode 的签名与内部实现 —— 「host 路径一字不改」是可被
+		// git diff 直接核对的红线。
+		if flags.useCLIRunner() {
+			r.runCLIMode(ctx, harness, baseURL, userToken, cli, paired, flags, forceInproc)
+			return
+		}
 		r.runRunnerMode(ctx, harness, baseURL, paired, flags)
 		return
 	}
@@ -419,14 +486,29 @@ func (r *runner) runAll(ctx context.Context, cli *http.Client, baseURL, user, pa
 		r.skip("端侧执行回执", "-mode=pair-only")
 		return
 	}
-	if external || harness == nil {
-		r.skip("任务派发", "外部模式：服务端目前没有触发 dispatcher.Dispatch 的 HTTP 端点，无法远程派发（见 README）")
-		r.skip("端侧执行回执", "外部模式：同上")
+
+	// ---------- 选通道：优先 HTTP，旧服务端降级进程内 ----------
+	//
+	// 这一段在 [3]/[4]/[5] 之后、[6] 之前：必须等端侧 WS 已在线，
+	// 否则调试端点的派发会因为「无在线设备」返回 device.no_online_device，
+	// 那是执行顺序错误而非端点缺陷。而「端点存不存在」的探测请求是零副作用的
+	// （空 tool_name → 400），所以放在这里探测不会污染任何状态。
+	ch, chErr := chooseDispatchChannel(ctx, cli, baseURL, userToken, harness, forceInproc)
+	if chErr != nil {
+		r.fail("派发通道选择", explainDispatchErr(chErr, "fs.list"))
+		r.skip("端侧执行回执", "派发通道不可用")
+		return
+	}
+	if ch == nil {
+		// 外部模式 + 旧服务端：既无 HTTP 端点，也无进程内派发器可降级。
+		r.skip("任务派发", "外部服务端无调试派发端点（HTTP 404/501，旧版本）且无进程内派发器可降级；"+
+			"升级服务端后重试（见 README 第 7 节）")
+		r.skip("端侧执行回执", "同上：派发未发生")
 		return
 	}
 
 	// ---------- ⑥ 派发任务 → 收 task.dispatch ----------
-	fmt.Println("\n[6] 服务端派发任务 → 端侧收 task.dispatch")
+	fmt.Printf("\n[6] 派发（%s）→ 端侧收 task.dispatch\n", ch.Label)
 	const toolName = "fs.list"
 	taskID := fmt.Sprintf("te-e2e-%d", time.Now().UnixNano())
 	runID := fmt.Sprintf("run-e2e-%d", time.Now().UnixNano())
@@ -437,15 +519,16 @@ func (r *runner) runAll(ctx context.Context, cli *http.Client, baseURL, user, pa
 	}
 	dispatchCh := make(chan dispatchOutcome, 1)
 	go func() {
-		// 注意：服务端**无 HTTP 派发端点**（Dispatch 只在单测里被调用过），
-		// 故这里直接在进程内调用派发器。这是本脚本自包含装配的根本原因。
-		res, derr := harness.Dispatch.Dispatch(ctx, device.TaskRequest{
+		// DeviceID 显式指定为刚配对的设备：调试端点虽然能自动挑在线设备，
+		// 但 e2e 必须证明「派发给了我刚配的这台」，否则多设备环境下断言会漂。
+		res, derr := ch.Dispatch(ctx, device.TaskRequest{
 			TaskID:      taskID,
 			RunID:       runID,
 			ToolEventID: taskID, // 跨仓约定：task_id 恒等于 tool_event_id（端侧据此做幂等）
 			ToolName:    toolName,
 			Args:        json.RawMessage(`{"path":"."}`),
-			Timeout:     10 * time.Second,
+			DeviceID:    paired.DeviceID,
+			Timeout:     15 * time.Second,
 		})
 		dispatchCh <- dispatchOutcome{res: res, err: derr}
 	}()
@@ -477,8 +560,15 @@ func (r *runner) runAll(ctx context.Context, cli *http.Client, baseURL, user, pa
 		r.fail("派发任务", fmt.Sprintf("deadline(%d) 已过期，端侧会直接放弃执行", task.Deadline))
 		return
 	}
-	r.pass("派发任务", fmt.Sprintf("task_id=%s tool=%s attempt=%d deadline=%s",
-		task.TaskID, task.ToolName, task.Attempt, time.UnixMilli(task.Deadline).Format("15:04:05")))
+	// HTTP 通道 = PASS；降级/强制进程内 = DEGRADED（不算失败，但汇总里单列）。
+	if ch.Degraded {
+		r.degraded(ch.StepName, fmt.Sprintf("task_id=%s tool=%s attempt=%d deadline=%s；%s",
+			task.TaskID, task.ToolName, task.Attempt,
+			time.UnixMilli(task.Deadline).Format("15:04:05"), ch.Note))
+	} else {
+		r.pass(ch.StepName, fmt.Sprintf("task_id=%s tool=%s attempt=%d deadline=%s",
+			task.TaskID, task.ToolName, task.Attempt, time.UnixMilli(task.Deadline).Format("15:04:05")))
+	}
 
 	// ---------- ⑦ 端侧执行 + progress + result ----------
 	fmt.Println("\n[7] 端侧执行（脚本扮演）→ 回 task.progress / task.result")
@@ -503,11 +593,11 @@ func (r *runner) runAll(ctx context.Context, cli *http.Client, baseURL, user, pa
 	r.pass("端侧执行回执", "task.progress + task.result 已上行（progress 不落库，result 收敛终态）")
 
 	// ---------- ⑧ 服务端侧收敛终态 ----------
-	fmt.Println("\n[8] 服务端侧收敛终态（Dispatch 返回值）")
+	fmt.Println("\n[8] 服务端侧收敛终态（派发返回值）")
 	select {
 	case out := <-dispatchCh:
 		if out.err != nil {
-			r.fail("服务端终态", "Dispatch 返回错误："+out.err.Error())
+			r.fail("服务端终态", "派发请求失败："+explainDispatchErr(out.err, toolName))
 			return
 		}
 		res := out.res
@@ -548,12 +638,16 @@ func (r *runner) runAll(ctx context.Context, cli *http.Client, baseURL, user, pa
 	}
 	// 给服务端读循环一点时间去处理这一帧（本帧不产生回执，只能等）
 	time.Sleep(300 * time.Millisecond)
-	res2, err := harness.Dispatch.Dispatch(ctx, device.TaskRequest{
+	// 重派必须走**同一条通道**：外部模式下 harness 为 nil，进程内 Dispatch 会 nil panic；
+	// 而走 HTTP 还能顺带覆盖「端点侧幂等键」这一层（端点内部同样走 dispatcher 缓存）。
+	res2, err := ch.Dispatch(ctx, device.TaskRequest{
 		TaskID: taskID, RunID: runID, ToolEventID: taskID, ToolName: toolName,
-		Args: json.RawMessage(`{"path":"."}`),
+		Args:     json.RawMessage(`{"path":"."}`),
+		DeviceID: paired.DeviceID,
+		Timeout:  15 * time.Second,
 	})
 	if err != nil {
-		r.fail("幂等校验", "重派同一 task_id 返回错误："+err.Error())
+		r.fail("幂等校验", "重派同一 task_id 返回错误："+explainDispatchErr(err, toolName))
 		return
 	}
 	if res2.Status != model.ToolOK {

@@ -269,3 +269,159 @@ func exeName() string {
 	}
 	return "hd-host"
 }
+
+// ============ hd-cli 端侧模式的纯逻辑单测（见 runner_cli.go） ============
+
+// TestUseCLIRunner_RequiresExplicitSelection 钉住「默认行为零变化」这条红线。
+//
+// hd-cli 必须被**显式**选择（-cli-bin 或 -runner-backend=cli）。仅因为机器上恰好构建过
+// hd-cli.exe 就把默认的 `-mode runner` 换掉，会让「默认入口测的是哪一个端侧」变得不可预期。
+func TestUseCLIRunner_RequiresExplicitSelection(t *testing.T) {
+	cases := []struct {
+		name  string
+		flags runnerFlags
+		want  bool
+	}{
+		{"默认（什么都不给）", runnerFlags{}, false},
+		{"只给了 host 的 -runner-bin", runnerFlags{BinPath: `..\hd-host.exe`}, false},
+		{"显式 backend=host", runnerFlags{Backend: backendHost}, false},
+		{"显式 backend=cli", runnerFlags{Backend: backendCLI}, true},
+		{"只给了 -cli-bin", runnerFlags{CliBinPath: `..\hd-cli.exe`}, true},
+		{"空白 -cli-bin 不算选择", runnerFlags{CliBinPath: "   "}, false},
+	}
+	for _, c := range cases {
+		if got := c.flags.useCLIRunner(); got != c.want {
+			t.Errorf("%s：useCLIRunner()=%v，期望 %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestCLIRunnerArgs_TokenOnlyAsFilePath 断言令牌**只以文件路径**出现在 argv。
+//
+// 这是 hd-cli 令牌红线的脚本侧一半：argv 对 `ps` / 任务管理器可见，
+// 因此 argv 里能出现的只能是「令牌文件路径」，绝不能是令牌本体。
+func TestCLIRunnerArgs_TokenOnlyAsFilePath(t *testing.T) {
+	const (
+		ws      = "ws://127.0.0.1:5611/api/v1/devices/ws"
+		tokPath = `/tmp/harness-e2e-hd-cli-token-123`
+		cfg     = `/tmp/harness-e2e-hd-cli-cfg-456`
+		secret  = "hgd_supersecret000"
+	)
+	args := cliRunnerArgs(ws, tokPath, cfg, true)
+	joined := strings.Join(args, " ")
+
+	for _, want := range []string{"--server", ws, "--token-file", tokPath, "--config-dir", cfg, "--dev"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("argv 缺少 %q：%v", want, args)
+		}
+	}
+	if strings.Contains(joined, secret) {
+		t.Errorf("argv 里出现了令牌本体（红线）：%v", args)
+	}
+	// --dev 必须是「追加项」而不是插在中间：参数配对错位会让 --config-dir 吃掉 --dev。
+	if args[len(args)-1] != "--dev" {
+		t.Errorf("--dev 应为最后一个参数，实际 %v", args)
+	}
+	// wantDev=false 时不得出现 --dev。
+	noDev := strings.Join(cliRunnerArgs(ws, tokPath, cfg, false), " ")
+	if strings.Contains(noDev, "--dev") {
+		t.Errorf("wantDev=false 时不应出现 --dev：%s", noDev)
+	}
+}
+
+// TestNeedsDevFlag_OnlyPlaintextWS 断言「只有明文 ws:// 才需要 --dev」。
+//
+// hd-cli 对 ws:// 无 --dev 会以退出码 2 拒绝启动；而 wss:// 若也加 --dev，
+// 会把「生产用的严格地址校验」在联调脚本里无谓放宽 —— 边界必须双向钉死。
+func TestNeedsDevFlag_OnlyPlaintextWS(t *testing.T) {
+	cases := map[string]bool{
+		"ws://127.0.0.1:5611/api/v1/devices/ws": true,
+		"WS://127.0.0.1:5611/api/v1/devices/ws": true, // 大小写不敏感
+		"wss://example.com/api/v1/devices/ws":   false,
+		"WSS://example.com/api/v1/devices/ws":   false,
+		"":                                      false,
+		"http://127.0.0.1:5611/x":               false, // 本不该出现，但绝不放宽
+	}
+	for url, want := range cases {
+		if got := needsDevFlag(url); got != want {
+			t.Errorf("needsDevFlag(%q)=%v，期望 %v", url, got, want)
+		}
+	}
+}
+
+// TestCLIExeNames_MatchesPlatform 断言 hd-cli 的探测文件名与平台一致
+// （Windows 上 cargo 产物必带 .exe；多试一次不带后缀的成本可忽略）。
+func TestCLIExeNames_MatchesPlatform(t *testing.T) {
+	names := cliExeNames()
+	if len(names) == 0 {
+		t.Fatal("cliExeNames() 不应为空")
+	}
+	if runtime.GOOS == "windows" {
+		if names[0] != "hd-cli.exe" {
+			t.Errorf("Windows 首项应为 hd-cli.exe，实际 %q", names[0])
+		}
+	} else if names[0] != "hd-cli" {
+		t.Errorf("非 Windows 首项应为 hd-cli，实际 %q", names[0])
+	}
+}
+
+// TestDetectCLIBinary_ExplicitPathIsTruth 断言显式 -cli-bin 一旦给出就**只认它**。
+//
+// 显式路径不可用时必须立刻报错，而不是「悄悄回落到自动探测」——
+// 后者会让「我明明指定了新版二进制，跑的却是旧产物」变成一个无人察觉的假绿。
+func TestDetectCLIBinary_ExplicitPathIsTruth(t *testing.T) {
+	bogus := filepath.Join(t.TempDir(), "does-not-exist", "hd-cli.exe")
+	bin, tried, err := detectCLIBinary(bogus)
+	if err == nil {
+		t.Fatalf("显式路径不存在时应报错，实际返回 %q", bin)
+	}
+	if len(tried) != 1 || !strings.Contains(tried[0].Reason, "-cli-bin") {
+		t.Errorf("应只尝试显式路径并注明来源，实际 %+v", tried)
+	}
+	if !strings.Contains(err.Error(), "-cli-bin") {
+		t.Errorf("错误信息应指名 -cli-bin，实际 %v", err)
+	}
+}
+
+// TestDetectCLIBinary_EmptyExplicitFallsThrough 断言「不给 -cli-bin」时走自动探测，
+// 且失败时把**试过的位置**全部列出（否则用户只知道"找不到"）。
+func TestDetectCLIBinary_EmptyExplicitFallsThrough(t *testing.T) {
+	t.Setenv("HD_CLI_BIN", "")
+	// 测试的 cwd 是包目录（cmd/device-e2e），故同级需求仓在 ../../../harness_desktop。
+	if _, err := os.Stat(filepath.Join("..", "..", "..", "harness_desktop")); err != nil {
+		t.Skip("本项目与 harness_desktop 必须同级；当前布局不同，跳过自动探测断言")
+	}
+	bin, tried, err := detectCLIBinary("")
+	if err == nil {
+		// 真构建过就直接核验探测结果合理（绝对路径、可 stat）。
+		if _, statErr := os.Stat(bin); statErr != nil {
+			t.Fatalf("探测返回的路径不可 stat：%q（%v）", bin, statErr)
+		}
+		if len(tried) == 0 {
+			t.Error("即使命中，也应返回尝试列表用于展示来源")
+		}
+		return
+	}
+	if len(tried) < 2 {
+		t.Errorf("自动探测失败时应列出多个候选位置，实际 %+v", tried)
+	}
+	for _, c := range tried {
+		if c.Reason == "" {
+			t.Errorf("候选 %q 缺少 Reason 说明", c.Path)
+		}
+	}
+}
+
+// TestCLIBuildHint_NoGuiFeature 断言构建提示里**不带** --features gui。
+//
+// hd-cli 的全部价值就在于不链接 Tauri/WebView2；提示写错会让人构建出 GUI 版并
+// 疑惑「为什么 CLI 会开窗口」，这类误导性提示比没有提示更糟。
+func TestCLIBuildHint_NoGuiFeature(t *testing.T) {
+	hint := cliBuildHint()
+	if !strings.Contains(hint, "cargo build -p hd-host --bin hd-cli") {
+		t.Errorf("构建提示应给出可直接照抄的命令：%s", hint)
+	}
+	if strings.Contains(hint, "--features gui") {
+		t.Errorf("hd-cli 的构建提示绝不能带 --features gui：%s", hint)
+	}
+}

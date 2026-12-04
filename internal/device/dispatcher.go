@@ -1,9 +1,10 @@
-package device
+﻿package device
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -50,6 +51,8 @@ const (
 	TaskErrorSendFailed = "device_send_failed"
 	// TaskErrorMalformed 端侧回报的终态不完整。
 	TaskErrorMalformed = "device_bad_result"
+	// TaskErrorToolNotInstalled 目标设备未安装该工具（**不可重试**，且**绝不降级/换设备**）。
+	TaskErrorToolNotInstalled = "device_tool_not_installed"
 )
 
 // 派发默认参数。
@@ -69,6 +72,17 @@ var ErrDeviceUnavailable = errors.New("device: 无在线执行设备")
 
 // ErrTaskInFlight 同一 task_id 正在执行中（服务端幂等保护，避免重复执行）。
 var ErrTaskInFlight = errors.New("device: 同一 task_id 正在执行")
+
+// ErrToolNotInstalled 目标设备未安装要派发的工具（**不可重试**：重派/换设备都无意义）。
+//
+// 🚨 必须与 ErrDeviceUnavailable 严格区分（P3-3 派发闸门铁律）：
+//   - ErrDeviceUnavailable = 端侧不可用 → 调用方**静默降级**本地执行（不变量 5）；
+//   - ErrToolNotInstalled  = 设备是好的，只是没装这个工具 → **禁止**降级本地
+//     （等于在错误的机器上执行），也**禁止**改派其他设备（等于越权改派）。
+//
+// 若不区分的后果：模型调了一个端侧未装的工具，服务端"好心"降级到本地执行，
+// 用户在手机空间里让 Agent 改文件，结果动的却是服务端工作区（执行面失真）。
+var ErrToolNotInstalled = errors.New("device: 目标设备未安装该工具")
 
 // TaskRequest 任务派发请求（由执行面路由 tools/device_runner 构造）。
 type TaskRequest struct {
@@ -130,6 +144,15 @@ type TaskResult struct {
 // 返回 ok=false 表示「无可派发设备」；返回的设备若已离线，派发器会继续尝试其它在线设备。
 type DevicePickFunc func(ctx context.Context, req TaskRequest) (deviceID string, ok bool)
 
+// DeviceToolsFunc 查询「某设备已安装了哪些工具」的回调（P3-3 派发闸门）。
+//
+// 返回该设备的**已装工具名清单**（裸名，如 "read_file"；服务端会同时兼容 "tool:read_file"）。
+// 与 service.DeviceService.PluginKeys 同源：dispatcher 是纯协议层，**绝不直接查库**，
+// 数据来源由装配点（cmd/harness-go）注入。
+//
+// 返回 error 表示「查不清」——派发器据此按「未确认安装」处理（fail-closed，宁可拒绝派发）。
+type DeviceToolsFunc func(ctx context.Context, deviceID string) ([]string, error)
+
 // DispatcherOptions 派发器依赖。
 type DispatcherOptions struct {
 	Log *slog.Logger
@@ -143,16 +166,22 @@ type DispatcherOptions struct {
 	OnProgress func(ctx context.Context, deviceID string, p TaskProgressPayload)
 	// Now 时钟注入（测试用；缺省 time.Now）。
 	Now func() time.Time
+	// DeviceTools 查询设备已装工具清单（P3-3 派发闸门；nil = **不过滤**，保持改造前行为）。
+	//
+	// 🚨 向后兼容铁律：为 nil 时**必须**完全保持改造前语义（只看在线，不看装没装）。
+	// 大量既有测试与 device-e2e 不注入它；改动这个默认行为会造成大面积回归。
+	DeviceTools DeviceToolsFunc
 }
 
 // Dispatcher 端侧任务派发器（实现网关 FrameHandler 与待派发计数）。
 type Dispatcher struct {
-	log        *slog.Logger
-	hub        *Hub
-	taskTTL    time.Duration
-	pick       DevicePickFunc
-	onProgress func(ctx context.Context, deviceID string, p TaskProgressPayload)
-	now        func() time.Time
+	log         *slog.Logger
+	hub         *Hub
+	taskTTL     time.Duration
+	pick        DevicePickFunc
+	onProgress  func(ctx context.Context, deviceID string, p TaskProgressPayload)
+	now         func() time.Time
+	deviceTools DeviceToolsFunc
 
 	mu      sync.Mutex
 	pending map[string]*pendingTask
@@ -213,14 +242,15 @@ func NewDispatcher(opts DispatcherOptions) *Dispatcher {
 		now = time.Now
 	}
 	return &Dispatcher{
-		log:        log,
-		hub:        opts.Hub,
-		taskTTL:    ttl,
-		pick:       opts.Pick,
-		onProgress: opts.OnProgress,
-		now:        now,
-		pending:    make(map[string]*pendingTask),
-		history:    make(map[string]historyEntry),
+		log:         log,
+		hub:         opts.Hub,
+		taskTTL:     ttl,
+		pick:        opts.Pick,
+		onProgress:  opts.OnProgress,
+		now:         now,
+		deviceTools: opts.DeviceTools,
+		pending:     make(map[string]*pendingTask),
+		history:     make(map[string]historyEntry),
 	}
 }
 
@@ -271,8 +301,27 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req TaskRequest) (TaskResult,
 	}
 	defer d.removePending(req.TaskID)
 
+	// P3-3 派发闸门：candidates 为空时会带回「为什么没有候选」（ErrToolNotInstalled / nil）
 	sent, lastErr := d.sendToCandidates(ctx, task, req)
 	if !sent {
+		// 🚨 P3-3 派发闸门：设备在线但**没装该工具** → 明确失败。
+		// 绝不降级本地（= 在错误的机器上执行），绝不改派其他设备（= 越权改派），
+		// 也绝不标 Degraded（那会让上游静默降级）。文案含「未安装」+ 工具名 + 设备 ID，
+		// 让模型理解重试无用，不再反复调用。
+		if errors.Is(lastErr, ErrToolNotInstalled) {
+			d.log.Warn("目标设备未安装该工具，拒绝派发（不可重试，不降级不改派）",
+				"task_id", req.TaskID, "run_id", req.RunID,
+				"tool", req.ToolName, "device_id", strings.TrimSpace(req.DeviceID))
+			return TaskResult{
+				TaskID:      req.TaskID,
+				DeviceID:    strings.TrimSpace(req.DeviceID),
+				Status:      model.ToolError,
+				Error:       lastErr.Error(),
+				SourceTrust: model.TrustUntrusted,
+				Degraded:    false,
+				Attempt:     task.attempt,
+			}, lastErr
+		}
 		reason := TaskErrorSendFailed
 		if lastErr == nil {
 			reason = TaskErrorUnavailable
@@ -310,10 +359,13 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req TaskRequest) (TaskResult,
 }
 
 // sendToCandidates 依次尝试候选设备，返回是否成功写出派发帧。
+//
+// 第二个返回值在**没有候选**时可能是 ErrToolNotInstalled（P3-3 派发闸门），
+// 由 Dispatch 据此判定「不可重试的明确失败」。
 func (d *Dispatcher) sendToCandidates(ctx context.Context, task *pendingTask, req TaskRequest) (bool, error) {
-	cands := d.candidates(ctx, req)
+	cands, candErr := d.candidates(ctx, req)
 	if len(cands) == 0 {
-		return false, nil
+		return false, candErr
 	}
 	var lastErr error
 	attempt := 0
@@ -361,32 +413,147 @@ func (d *Dispatcher) sendToCandidates(ctx context.Context, task *pendingTask, re
 // 构造 DeviceTask 时未填 DeviceID，导致这里 req.DeviceID 恒为空 → 走下面的
 // `hub.IDs()` 分支（全部在线设备按 ID 排序取首个）。已在 device_runner.go
 // 的 runOnDevice 里修好，本函数的严格语义是那条链路成立的前提。
-func (d *Dispatcher) candidates(ctx context.Context, req TaskRequest) []string {
+//
+// 🚨 P3-3 派发闸门：d.deviceTools 注入后，「设备是否装了该工具」也参与候选判定。
+// 为什么必须做：注入侧（service.ToolView）已经只给模型看该设备真实装了的工具，
+// 但模型仍可能凭历史上下文/猜测调一个未装的工具；若派发侧不拦住，就会被派出去，
+// 端侧只能回「未实现该工具」，模型再反复重试 —— 白白烧掉多轮对话。
+//
+// 前提说明（服务端专属工具，如 spawn_subagent）：派发侧**不**做服务端专属判定，
+// 因为调用方（tools.DeviceRunner）本就不会为其填 DeviceID（见 service.ToolView 的
+// serverOnlyNote 机制）。若真有人给服务端专属工具指定了设备，这里会因「该设备没装
+// 它」而明确失败 —— 方向是安全的（拒绝而非越权执行）。
+//
+// 第二个返回值仅在有候选但被闸门拒掉时非 nil（ErrToolNotInstalled）；
+// 其它「没候选」的情形（未注入 / 设备离线）保持 nil，与改造前语义完全一致。
+func (d *Dispatcher) candidates(ctx context.Context, req TaskRequest) ([]string, error) {
 	if d.hub == nil {
-		return nil
+		return nil, nil
 	}
 	if id := strings.TrimSpace(req.DeviceID); id != "" {
 		if d.hub.Online(id) {
-			return []string{id}
+			// 指定设备在线：注入后还要确认「它装了该工具」。
+			if !d.filterByTool(req) {
+				return []string{id}, nil
+			}
+			installed, err := d.deviceHasTool(ctx, id, req.ToolName)
+			if err != nil {
+				// fail-closed：查不清就当没装（宁可拒绝派发，也不要在未确认的设备上执行）。
+				return nil, fmt.Errorf("%w: 无法确认设备 %s 是否安装了工具 %s（%v）",
+					ErrToolNotInstalled, id, req.ToolName, err)
+			}
+			if !installed {
+				// 🚨 绝不改派其他设备：用户/会话指定的是这台，换机 = 执行面失真。
+				return nil, fmt.Errorf("%w: 该工具（%s）未在设备 %s 上安装，未执行"+
+					"（不可重试：请换用该设备已安装的工具，或先在设备上安装它；服务端不会改派其他设备）",
+					ErrToolNotInstalled, req.ToolName, id)
+			}
+			return []string{id}, nil
 		}
 		// 指定设备离线：**不**回退到其他设备，返回空集让派发明确失败。
 		d.log.Debug("指定执行设备不在线，拒绝回退其他设备",
 			"task_id", req.TaskID, "device_id", id)
-		return nil
+		return nil, nil
+	}
+	if !d.filterByTool(req) {
+		// 未注入 DeviceTools（或无法判定工具名）→ 完全保持改造前行为。
+		if d.pick != nil {
+			if id, ok := d.pick(ctx, req); ok {
+				if d.hub.Online(id) {
+					return []string{id}, nil
+				}
+				// 策略选中的设备已离线：退化为「任一在线设备」，避免把可派发任务误降级
+				d.log.Debug("策略选中的设备已离线，回退到其他在线设备",
+					"task_id", req.TaskID, "picked", id)
+			}
+		}
+		ids := d.hub.IDs()
+		sort.Strings(ids)
+		return ids, nil
+	}
+
+	// 自动挑选 + 闸门：在「策略首选 + 全量在线」里，只保留**装了该工具**的设备。
+	//
+	// 为什么允许在这里换设备（而指定设备时禁止）：自动挑选本就无归属，
+	// 挑一台装了该工具的机器是正确的执行面；反过来「随便取一台在线的」才是失真。
+	var cands []string
+	seen := make(map[string]struct{}, 4)
+	push := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		if !d.hub.Online(id) {
+			return
+		}
+		installed, err := d.deviceHasTool(ctx, id, req.ToolName)
+		if err != nil {
+			d.log.Warn("自动挑选：无法确认设备是否安装该工具，跳过该设备（fail-closed）",
+				"task_id", req.TaskID, "device_id", id, "tool", req.ToolName, "err", err)
+			return
+		}
+		if !installed {
+			d.log.Debug("自动挑选：设备未安装该工具，跳过",
+				"task_id", req.TaskID, "device_id", id, "tool", req.ToolName)
+			return
+		}
+		seen[id] = struct{}{}
+		cands = append(cands, id)
 	}
 	if d.pick != nil {
 		if id, ok := d.pick(ctx, req); ok {
-			if d.hub.Online(id) {
-				return []string{id}
-			}
-			// 策略选中的设备已离线：退化为「任一在线设备」，避免把可派发任务误降级
-			d.log.Debug("策略选中的设备已离线，回退到其他在线设备",
-				"task_id", req.TaskID, "picked", id)
+			push(id)
 		}
 	}
 	ids := d.hub.IDs()
 	sort.Strings(ids)
-	return ids
+	for _, id := range ids {
+		push(id)
+	}
+	if len(cands) == 0 {
+		// 明确报「没有已安装该工具的在线设备」，绝不回退到「随便取一个在线的」。
+		return nil, fmt.Errorf("%w: 没有已安装工具（%s）的在线设备，未派发"+
+			"（不可重试：请先在设备上安装该工具）", ErrToolNotInstalled, req.ToolName)
+	}
+	return cands, nil
+}
+
+// filterByTool 是否需要按「已装工具」过滤（P3-3）。
+//
+// 两个前置条件缺一不可：注入了 DeviceTools、工具名非空。任一缺失都**不过滤**，
+// 保证改造前行为 100% 不变（大量既有测试与 device-e2e 不注入 DeviceTools）。
+func (d *Dispatcher) filterByTool(req TaskRequest) bool {
+	return d.deviceTools != nil && strings.TrimSpace(req.ToolName) != ""
+}
+
+// deviceHasTool 判定某设备是否安装了指定工具（唯一判据实现，不重复前缀剥离逻辑）。
+//
+// 兼容两种清单口径（与 service.installedSet.hasTool 一致）：
+//   - 裸名 `read_file`            —— DeviceService.PluginKeys 的返回口径
+//   - `tool:read_file`            —— capabilities 表里剥掉 plugin: 后的写入口径
+//   - `plugin:tool:read_file`     —— 未剥前缀的原始能力名（容错）
+func (d *Dispatcher) deviceHasTool(ctx context.Context, deviceID, toolName string) (bool, error) {
+	toolName = strings.TrimSpace(toolName)
+	if toolName == "" {
+		return true, nil
+	}
+	keys, err := d.deviceTools(ctx, deviceID)
+	if err != nil {
+		return false, err
+	}
+	want := []string{toolName, "tool:" + toolName, "plugin:tool:" + toolName}
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		for _, w := range want {
+			if k == w {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // concludeTimeout deadline 到期收敛为失败（若真实结果已抢先收敛，以真实结果为准）。

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"harness-go/internal/apperr"
+	"harness-go/internal/approval"
 	"harness-go/internal/auth"
 	"harness-go/internal/device"
 	"harness-go/internal/events"
@@ -51,6 +52,18 @@ type Deps struct {
 	Rollback *service.RollbackService
 	// Artifacts 制品下载（R4：按快照 CAS 引用寻址；nil 时相关端点返回 unavailable）
 	Artifacts *service.ArtifactService
+	// ArtifactCatalog 可发布制品目录（工具分发 P1 发布侧，迁移 0016）。
+	// 职责：列出服务端可发布制品，并可按 device_id 标注该设备的差量动作
+	// （install/upgrade/skip/blocked，口径复用 artifact_plan.PlanInstall）。
+	// 与 Artifacts 的区别：后者取「已产出的快照二进制」，本项回答「能发布/该装什么」。
+	// nil 时 /artifacts 与 /artifacts/{id}/download 返回 unavailable。
+	ArtifactCatalog *service.ArtifactCatalogService
+	// ArtifactStorage 制品二进制存储（<dataDir>/artifacts/<kind>/<name>/<version>/pkg.zip）。
+	// 职责单一：把目录行映射到磁盘文件并做防目录穿越校验（三段字段全部校验）。
+	// 与 ArtifactCatalog 的分工：Catalog 回答「有什么」，Storage 回答「字节在哪」。
+	// nil 时 /artifacts/{id}/download 返回 unavailable（不回落占位 URL ——
+	// 宁可明说不支持，也不给客户端一个注定 404 的地址）。
+	ArtifactStorage *service.ArtifactStorage
 	// Bundles 会话导出包（R2 会话导出；nil 时相关端点返回 unavailable）
 	Bundles *service.BundleService
 	// Backups 全量备份 / 恢复（R2；nil 时相关端点返回 unavailable）
@@ -81,6 +94,22 @@ type Deps struct {
 	// DeviceState 设备状态广播总线（nil 时 /devices/events 返回 503 device.disabled）。
 	// 由 cmd 装配：把 Hub 的 OnOnline/OnOffline 与 StateBus.MarkOnline/MarkOffline 组合。
 	DeviceState *device.StateBus
+	// DeviceTask 单次设备任务派发（调试/联调用；nil 时 /devices/tasks 返回 503 device.disabled）。
+	//
+	// 为什么用接口而不是直接持有 *device.Dispatcher：与 Devices / DeviceState 口径一致 ——
+	// api 层只依赖「能力」，具体实现由 cmd 装配点注入，测试可注入假实现。
+	// 与产品侧的区别见 device_tasks_handler.go 头注释（无 Run、无会话、审批同步判定）。
+	DeviceTask DeviceTaskDispatcher
+	// ToolRisk 查询工具风险级（nil 时一律按 danger 处理 —— 保守拒绝）。
+	//
+	// 注意：本端口为 nil **不**返回 503（与 DeviceTask/ApprovalGate 不同）：
+	// 前者是「装配缺失」（设备域整个没接上，无从派发），后者是「能力缺失」
+	// （工具注册表没注入，仍可派发，只是无法分辨风险 → 保守按最高风险判定并走审批）。
+	// 把能力缺失也当成装配缺失会掩盖真实问题，故只降级为保守拒绝。
+	ToolRisk func(toolName string) (model.Risk, bool)
+	// ApprovalGate 审批闸门（nil 时 /devices/tasks 返回 503 device.disabled）。
+	// 与产品侧工具执行复用同一闸门实例，只用其 Evaluate 做同步判定，绝不 Register/Await。
+	ApprovalGate *approval.Gate
 	// SessionEvents 会话列表变更总线（nil 时 /sessions/events 返回 unavailable）。
 	//
 	// 为什么需要它：各端此前只能刷新「打开中的会话内内容」，对话列表与每会话状态

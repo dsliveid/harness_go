@@ -130,6 +130,24 @@ const (
 	// 前端应据此提示「设备已离线，请先让设备上线」，而非笼统的通用错误。
 	// 对照：服务端内置空间（ws-server）恒在线，永不返回本错误。
 	CodeDeviceOffline Code = "device.offline"
+
+	// —— 调试/联调派发端点（POST /api/v1/devices/tasks；docs/Agent自驱动联调CLI实施计划.md §3）——
+
+	// CodeDeviceApprovalRequired 该工具在当前模式下必须人工审批，调试端点无法同步等待。
+	//
+	// 语义：调试端点固定使用 approval.ModeConfirm 做**同步**判定，只放行只读工具；
+	// 写类/命令类/高危类一律 403 且**绝不登记待决审批、绝不阻塞**（否则调试 CLI 会挂 5 分钟）。
+	// 需要写能力时走产品侧会话（有审批通道），不走本端点。
+	CodeDeviceApprovalRequired Code = "device.approval_required"
+	// CodeDeviceNoOnlineDevice 无可用在线执行设备（派发器 ErrDeviceUnavailable 或降级）。
+	//
+	// ⚠️ 调试端点专用语义：产品侧「端侧不可用静默降级 executor=server 不报错」是正确设计，
+	// 但调试端点必须让 Agent 看见「端侧根本没连上」这一事实，故显式 503 而非 200。
+	CodeDeviceNoOnlineDevice Code = "device.no_online_device"
+	// CodeDeviceDispatchFailed 派发链路失败（端侧返回畸形终态 / 通道写失败等非预期错误）。
+	CodeDeviceDispatchFailed Code = "device.dispatch_failed"
+	// CodeDeviceTaskInFlight 同一 task_id 正在执行中（派发器幂等保护）。
+	CodeDeviceTaskInFlight Code = "device.task_in_flight"
 )
 
 // Error 统一错误类型。
@@ -238,13 +256,17 @@ func StatusFor(code Code) int {
 	case CodeUnauthorized, CodeAuthInvalidCredentials, CodeAuthSignExpired,
 		CodeAuthSessionExpired, CodeDevicePairCodeInvalid, CodeDeviceRevoked:
 		return http.StatusUnauthorized
-	case CodeForbidden, CodeAuthSSODisabled, CodeToolDenied, CodeApprovalDeviceMismatch:
+	case CodeForbidden, CodeAuthSSODisabled, CodeToolDenied, CodeApprovalDeviceMismatch,
+		// 调试派发端点：需审批的工具在同步判定下无法放行（只读工具才允许走该端点）。
+		CodeDeviceApprovalRequired:
 		return http.StatusForbidden
 	case CodeNotFound, CodeSessionNotFound, CodeRunNotFound, CodeToolNotFound,
 		CodeApprovalNotFound, CodeDeviceNotFound, CodeFSPathNotFound:
 		return http.StatusNotFound
 	case CodeConflict, CodeRunStateConflict, CodeApprovalAlreadyDecide,
 		CodeDeviceProtocolMismatch, CodeFSHostOffline, CodeFSHostUnsupported,
+		// 同一 task_id 在途：幂等冲突，调用方应换 ID 或等终态（409）。
+		CodeDeviceTaskInFlight,
 		// 设备离线拒发起对话：属「当前状态不满足」而非「没权限」，409 让前端提示用户恢复设备。
 		CodeDeviceOffline,
 		// 归属未知是"状态需要修正"而非"没权限"：端侧要据此提示重新配对。
@@ -260,8 +282,14 @@ func StatusFor(code Code) int {
 	case CodeStorageBlobTooLarge:
 		return http.StatusRequestEntityTooLarge
 	case CodeUnavailable, CodeToolUnavailable, CodePluginDegraded,
-		CodeStorageSessionPoolClosed, CodeRunConcurrencyFull, CodeDeviceDisabled:
+		CodeStorageSessionPoolClosed, CodeRunConcurrencyFull, CodeDeviceDisabled,
+		// 调试派发端点：无在线设备 / 降级（I-3：必须 5xx，绝不 200）。
+		CodeDeviceNoOnlineDevice:
 		return http.StatusServiceUnavailable
+	// 调试派发端点：派发链路失败（端侧畸形终态 / 通道写失败）→ 502 Bad Gateway
+	// （服务端本身正常，是它代理的下游执行端出了问题）。
+	case CodeDeviceDispatchFailed:
+		return http.StatusBadGateway
 	default:
 		return http.StatusInternalServerError
 	}

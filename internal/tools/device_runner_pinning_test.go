@@ -131,20 +131,37 @@ func TestTryDeviceInFlightOnExplicitDeviceDoesNotFallback(t *testing.T) {
 }
 
 // ⑤ 非端侧工具（Executor=server）：无论是否指定设备都不派发。
+//
+// L3（2026-12）收紧：指定了设备时不再 return false 降级本地，而是显式失败
+// （归属 device + untrusted）。「不派发端侧」与「不在本地执行」两条断言都在，
+// 语义比原来更严：既不许改派端侧，也不许落回服务端。
 func TestTryDeviceSkipsServerOnlyTool(t *testing.T) {
 	exec := &recordingExecutor{online: 1}
 	r := &Runner{}
 	r.SetDeviceExecutor(exec)
 
 	spec := toolapi.Spec{Name: "echo", Risk: toolapi.RiskReadonly, Executor: toolapi.ExecutorServer}
-	_, ok := r.tryDevice(context.Background(), spec, agent.ToolRunRequest{
+
+	// 未指定设备：维持旧的静默降级语义（本地执行本来就是正确执行面）。
+	if _, ok := r.tryDevice(context.Background(), spec, agent.ToolRunRequest{
+		RunID: "run-1", ToolEventID: "ev-1", ArgsJSON: `{}`,
+	}); ok {
+		t.Fatal("未指定设备时服务端工具不应被端侧接管")
+	}
+
+	// 指定设备：必须显式失败，既不改派端侧，也不降级本地。
+	res, ok := r.tryDevice(context.Background(), spec, agent.ToolRunRequest{
 		RunID: "run-1", ToolEventID: "ev-1", ArgsJSON: `{}`, DeviceID: "dev-a",
 	})
-	if ok {
-		t.Fatal("服务端工具不应派发到端侧")
+	if !ok {
+		t.Fatal("指定设备 + 服务端专属工具必须显式失败（ok=false 会被调用方降级到本地执行）")
 	}
 	if len(exec.tasks) != 0 {
 		t.Fatalf("服务端工具不应产生派发，实际 %d 次", len(exec.tasks))
+	}
+	if res.Status != model.ToolError || res.Executor != model.ExecutorDevice ||
+		res.DeviceID != "dev-a" || res.SourceTrust != model.TrustUntrusted || res.Error == "" {
+		t.Fatalf("应显式失败且归属 device/untrusted，得到 %+v", res)
 	}
 }
 

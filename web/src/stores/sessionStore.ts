@@ -86,6 +86,26 @@ function persistScope(st: { projects: Project[]; workspaces: Workspace[]; active
 }
 
 /**
+ * 存量项目归属的一次性自愈回写。
+ *
+ * 背景：0009 迁移把历史项目的 workspace_id 一律回填成 ws-server（兜底默认，非用户选择）。
+ * 这些项目在**桌面端本地**才记着真实归属（旧版本只写 localStorage）。若 loadProjects
+ * 直接采信服务端，桌面端原本正确的归属会被打回"服务端"，等于把要修的现象反向重演一遍。
+ *
+ * 因此对这批数据的处理是「先按本地显示，再后台把真实值写回服务端」，写回成功后
+ * 服务端即成为唯一权威，后续任何端（含浏览器）看到的归属都一致 —— 这才是根治。
+ *
+ * 失败静默：这是纯自愈通道，失败不应打扰用户，下次 loadProjects 会自动重试。
+ */
+function reconcileProjectWorkspaces(items: Array<{ id: string; workspaceId: string }>) {
+  for (const it of items) {
+    void api.updateProject(it.id, { workspaceId: it.workspaceId }).catch(() => {
+      /* 自愈失败静默：下次 loadProjects 重新对齐 */
+    })
+  }
+}
+
+/**
  * 把项目设置补丁写到服务端，**成功后**才更新本地 state。
  *
  * 为什么不用乐观更新：这些配置（约束 / 规划模式 / 数据权限）会被后端真正消费
@@ -892,9 +912,14 @@ export const useSessions = create<SessionState>((set, get) => ({
         name: p.name,
         path: p.path,
         defaultAccessMode: p.defaultAccessMode,
+        // 归属空间必须显式上报服务端落库（此前只写本地 localStorage，
+        // 换端后归属丢失 → 项目在浏览器里全被显示成"服务端项目"）。
+        workspaceId: p.workspaceId,
       })
       set((s) => ({
-        projects: s.projects.map((x) => (x.id === id ? { ...created, workspaceId: x.workspaceId } : x)),
+        projects: s.projects.map((x) =>
+          x.id === id ? { ...created, workspaceId: created.workspaceId ?? x.workspaceId } : x,
+        ),
         sessions: s.sessions.map((x) => (x.projectId === id ? { ...x, projectId: created.id } : x)),
       }))
       persistScope(get())
@@ -942,19 +967,33 @@ export const useSessions = create<SessionState>((set, get) => ({
   // 0014 起 constraints / planMode 也由服务端持久化，因此不再需要与本地
   // localStorage 按 id 合并（旧实现那样做是为了保住「服务端不认识」的前端字段）。
   // 现在服务端回包即完整真相：整段替换即可，避免本地残留值反向污染服务端。
-  // workspaceId 仍是纯前端概念（项目归属哪台设备的执行面），由本地按 id 保留。
+  //
+  // 🚨 workspaceId 自 0016 起是**服务端权威字段**（projects.workspace_id），
+  // 不再是"纯前端概念"。合并方向必须以服务端为准：本地值只在服务端缺省时兜底，
+  // 否则「同一个项目在不同端显示不同归属」永远无法收敛。
+  //
+  // ⚠️ 唯一例外是**存量数据对齐**：0009 迁移把历史项目的 workspace_id 一律回填成
+  // ws-server（这是兜底默认值，并非用户的选择）。若这里直接采信，桌面端原本正确的
+  // 归属会被打回「服务端」——正好是本次要修的现象反向上演。故对「服务端=兜底值 且
+  // 本地=某台设备真实空间」这一种情形保留本地值展示，并后台回写服务端对齐一次。
   loadProjects: async () => {
     try {
       const list = await api.listProjects()
-      set((st) => {
-        const prevById = new Map(st.projects.map((p) => [p.id, p]))
-        const merged = list.map((p) => ({
-          ...p,
-          workspaceId: p.workspaceId ?? prevById.get(p.id)?.workspaceId,
-        }))
+      const prevById = new Map(get().projects.map((p) => [p.id, p]))
+      const pending: Array<{ id: string; workspaceId: string }> = []
+      set(() => {
+        const merged = list.map((p) => {
+          const serverWs = p.workspaceId ?? DEFAULT_WORKSPACE_ID
+          const localWs = prevById.get(p.id)?.workspaceId
+          const useLocal =
+            serverWs === DEFAULT_WORKSPACE_ID && !!localWs && localWs !== DEFAULT_WORKSPACE_ID
+          if (useLocal) pending.push({ id: p.id, workspaceId: localWs! })
+          return { ...p, workspaceId: useLocal ? localWs : serverWs }
+        })
         return { projects: merged }
       })
       persistScope(get())
+      if (pending.length > 0) void reconcileProjectWorkspaces(pending)
     } catch {
       // 失败不打断工作台加载：保留本地缓存项目，权限裁决仍在服务端
       useUI.getState().toast('error', '加载项目列表失败，已使用本地缓存')

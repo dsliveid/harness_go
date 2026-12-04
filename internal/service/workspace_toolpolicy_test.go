@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -249,19 +250,64 @@ func TestPolicyDanglingWorkspaceIsNone(t *testing.T) {
 }
 
 // executionDeviceID：工具执行面必须落在会话绑定的设备上，内置空间才是空串。
+//
+// 🚨 L1 fail-closed：除「无 workspace_id 纯对话」与「内置 ws-server」外，
+// 任何解析不出来的情形都必须返回错误，绝不静默返回空串（空串 = 服务端本地执行）。
 func TestExecutionDeviceID(t *testing.T) {
 	env := newPolicyEnv(t)
 	env.addDevice(t, "dev-x", model.DeviceKindDesktop)
 	env.addWorkspace(t, "ws-x", model.WorkspaceKindDesktop, "dev-x")
 
-	if got := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: "ws-x"}); got != "dev-x" {
-		t.Fatalf("应返回绑定设备 dev-x，得到 %q", got)
+	if got, err := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: "ws-x"}); err != nil || got != "dev-x" {
+		t.Fatalf("应返回绑定设备 dev-x 且无错误，得到 %q / %v", got, err)
 	}
-	if got := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: store.BuiltinWorkspaceServerID}); got != "" {
-		t.Fatalf("内置空间应返回空串（服务端本地执行），得到 %q", got)
+	if got, err := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: store.BuiltinWorkspaceServerID}); err != nil || got != "" {
+		t.Fatalf("内置空间应返回空串（服务端本地执行）+ nil，得到 %q / %v", got, err)
 	}
-	if got := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: ""}); got != "" {
-		t.Fatalf("纯对话应为空串，得到 %q", got)
+	if got, err := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: ""}); err != nil || got != "" {
+		t.Fatalf("纯对话应返回空串 + nil（协议 §3.3 无执行面），得到 %q / %v", got, err)
+	}
+}
+
+// L1-①：非内置工作空间未绑定设备 ⇒ 必须报错（不得降级为服务端本地执行）。
+func TestExecutionDeviceIDUnboundWorkspaceFails(t *testing.T) {
+	env := newPolicyEnv(t)
+	env.addWorkspace(t, "ws-unbound", model.WorkspaceKindDesktop, "")
+
+	got, err := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: "ws-unbound"})
+	if err == nil {
+		t.Fatalf("未绑定设备的工作空间必须返回错误（fail-closed），得到 deviceID=%q err=nil", got)
+	}
+	if !errors.Is(err, ErrExecutionHostUnbound) {
+		t.Fatalf("错误应为 ErrExecutionHostUnbound，得到 %v", err)
+	}
+	if got != "" {
+		t.Fatalf("报错时不得同时给出设备 ID（否则调用方可能继续派发），得到 %q", got)
+	}
+}
+
+// L1-②：会话绑定的工作空间查不到（悬空外键）⇒ 必须报错。
+func TestExecutionDeviceIDDanglingWorkspaceFails(t *testing.T) {
+	env := newPolicyEnv(t)
+
+	got, err := env.svc.executionDeviceID(env.ctx, &model.Session{WorkspaceID: "ws-does-not-exist"})
+	if err == nil {
+		t.Fatalf("悬空 workspace_id 必须返回错误（fail-closed），得到 deviceID=%q err=nil", got)
+	}
+	if !errors.Is(err, ErrExecutionHostDangling) {
+		t.Fatalf("错误应为 ErrExecutionHostDangling，得到 %v", err)
+	}
+	if got != "" {
+		t.Fatalf("报错时不得同时给出设备 ID，得到 %q", got)
+	}
+}
+
+// L1-③：装配期防御（sess 为 nil）保持「空 + nil」，不引入新的失败面。
+func TestExecutionDeviceIDNilSessionIsEmpty(t *testing.T) {
+	env := newPolicyEnv(t)
+	got, err := env.svc.executionDeviceID(env.ctx, nil)
+	if err != nil || got != "" {
+		t.Fatalf("sess 为 nil 应返回空串 + nil，得到 %q / %v", got, err)
 	}
 }
 

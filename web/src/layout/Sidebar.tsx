@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import {
   Plus, ChevronDown, ChevronRight, Pin, Folder,
   MoreHorizontal, MessageSquare, Sliders, Settings, Pencil,
-  Archive, Trash2, FolderKanban, CalendarClock, Blocks, SquarePen
+  Archive, Trash2, FolderKanban, CalendarClock, Blocks, SquarePen, Package
 } from 'lucide-react'
 import { useSessions, wsOfProject, wsOfSession } from '../stores/sessionStore'
 import { useUI } from '../stores/uiStore'
@@ -43,7 +43,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
     createProject, renameProject, removeProject, toggleProjectPin,
     workspaces, activeWorkspaceId,
   } = useSessions()
-  const { toast, setAdvanced, setSettings, scheduledOpen, pluginsOpen, setScheduled, setPlugins } = useUI()
+  const { toast, setAdvanced, setSettings, scheduledOpen, pluginsOpen, artifactsOpen, setScheduled, setPlugins, setArtifacts } = useUI()
   const enabledTasks = useSchedule((s) => s.tasks.filter((t) => t.enabled).length)
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -193,6 +193,13 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           active={pluginsOpen}
           onClick={() => go(() => setPlugins(true))}
         />
+        {/* 制品管理（工具分发发布侧）：可发布制品目录 + 设备差量结论 + 下载入口 */}
+        <NavRow
+          icon={<Package size={13} />}
+          label="制品管理"
+          active={artifactsOpen}
+          onClick={() => go(() => setArtifacts(true))}
+        />
       </div>
 
       {/* 离线工作空间提示：仅可查看历史对话 */}
@@ -323,10 +330,21 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 
         {/* 纯对话分组 */}
         <div>
-          <div className="flex items-center gap-1.5 px-2 py-1 text-inkdim">
-            <MessageSquare size={13} className="text-inkfaint" />
-            <span className="text-[12px] font-medium">纯对话</span>
-            <span className="text-[10px] font-mono text-inkfaint">({looseSessions.length})</span>
+          <div className="flex items-center justify-between px-2 py-1 text-inkdim">
+            <div className="flex items-center gap-1.5">
+              <MessageSquare size={13} className="text-inkfaint" />
+              <span className="text-[12px] font-medium">纯对话</span>
+              <span className="text-[10px] font-mono text-inkfaint">({looseSessions.length})</span>
+            </div>
+            {/* 新建纯对话入口：与项目分组标题行的「+」同构，免去回到顶部点「新建对话」。
+                create() 不传 projectId ⇒ 会话落在「纯对话」组，不进任何项目。 */}
+            <button
+              className="w-5 h-5 rounded hover:bg-panel2 flex items-center justify-center text-inkfaint hover:text-accent transition-colors"
+              title="新建对话（不归属项目）"
+              onClick={() => goChat(() => create())}
+            >
+              <Plus size={13} />
+            </button>
           </div>
           <div className="space-y-0.5 mt-0.5">
             {looseVisible.map((s) => (

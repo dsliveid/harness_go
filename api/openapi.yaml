@@ -1994,6 +1994,66 @@ paths:
               schema: { $ref: "#/components/schemas/ErrorBody" }
         "503":
           $ref: "#/components/responses/DeviceUnavailable"
+  /api/v1/devices/tasks:
+    post:
+      tags: [devices]
+      summary: 设备任务派发（调试/联调用；**需用户令牌**）
+      description: |
+        Agent 自驱动联调的派发入口（docs/Agent自驱动联调CLI实施计划.md §3）。
+
+        **定位：调试端点，不是产品侧工具执行通道**。与产品侧的四点刻意差异：
+        1. 无 Run / 无会话 —— 不校验 `run_id` 存在性，也不落 tool_event；
+        2. 审批**同步**判定 —— 固定 `access_mode=confirm`，**只放行只读工具**；
+           写类/命令类/高危类一律 `403 device.approval_required`，且**绝不阻塞等待人工审批**；
+        3. `degraded` 显式失败 —— 端侧不可用时返回 `503 device.no_online_device`，
+           **绝不返回 200**（产品侧「静默降级 executor=server」是正确设计，但调试端点必须让调用方
+           看见「端侧根本没连上」这一事实）；
+        4. 无任何免审批旁路。
+
+        不变量：
+        - **I-1** `task_id` 与 `tool_event_id` 必须一致（互补；都传且不等 → 400）；
+          都为空时服务端生成 `dbg_` 前缀 ID（与产品侧 `tx_` 区分，便于日志辨识调试流量）；
+        - **I-2** `source_trust` 恒为 `untrusted`，只从派发结果原样透出，请求体**不接受**该字段；
+        - **I-3** `degraded == true` → 5xx，绝不 200。
+
+        错误码：`device.disabled`(503) / `invalid_argument`(400) /
+        `device.approval_required`(403) / `device.task_in_flight`(409) /
+        `device.no_online_device`(503) / `device.dispatch_failed`(502)。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeviceTaskRequest" }
+      responses:
+        "200":
+          description: 派发终态（端侧真实执行并收敛）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeviceTaskResult" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: 缺少或无效的用户令牌
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: 该工具需人工审批（调试端点仅支持只读工具），code=device.approval_required
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: 同一 task_id 正在执行中，code=device.task_in_flight
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: 派发链路失败（端侧畸形终态 / 通道写失败），code=device.dispatch_failed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          $ref: "#/components/responses/DeviceUnavailable"
   /api/v1/sessions/{sid}/lease:
     parameters:
       - $ref: "#/components/parameters/SessionID"
@@ -2667,6 +2727,52 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: 已禁用 }
+  /api/v1/artifacts:
+    get:
+      tags: [artifacts]
+      summary: 列出可发布制品（工具分发 P1 发布侧，迁移 0016）
+      description: |
+        返回 `artifacts` 可发布制品目录。与 `tool_packages`（本机已安装状态，一包一行）
+        **本质不同**：本表按 `(kind, name, version)` 粒度，**多版本并存** ——
+        客户端可能停在旧版，服务端必须能下发历史版本。
+        可选 `kind` 过滤（package / skill / mcp / builtin / wasm）。
+        给了 `device_id` 则按该设备**已装投影**逐项标注差量动作 `action`：
+        `install`（未装）/ `upgrade`（已装旧版）/ `skip`（已是最新）/ `blocked`（依赖或宿主版本不满足，带 `reason`）；
+        不给 `device_id` 时 `checked=false` 且 `action` 恒为空（「没问过设备」不是任何一种安装结论）。
+        差量口径复用 service.artifact_plan.PlanInstall（唯一实现，无第二套规则）。
+        设备不存在返回 404 device.not_found，绝不降级为「返回全部且无动作」。
+      parameters:
+        - { name: kind, in: query, required: false, schema: { type: string } }
+        - { name: device_id, in: query, required: false, schema: { type: string } }
+      responses:
+        "200":
+          description: 制品目录（含本次差量动作与 download_path）
+          content:
+            application/json:
+              schema: { type: object }
+        "401": { description: 未鉴权 }
+        "404": { description: device_id 指定的设备不存在（device.not_found） }
+        "503": { description: 制品目录子系统未接入 }
+  /api/v1/artifacts/{id}/download:
+    get:
+      tags: [artifacts]
+      summary: 取制品下载地址（本轮为占位 URL，待接入真实制品存储）
+      description: |
+        返回该制品的 `content_hash` / `signature`（端侧验签与防篡改依据）与下载 `url`。
+        ⚠️ 本轮 `placeholder=true`：`url` 指向 /api/v1/artifacts/deliver/{id}（尚未注册的路由），
+        客户端必须据 `placeholder` 提示「暂不可下载」，不得把 URL 直接交给用户点击。
+        注意本端点与 `/api/v1/artifacts/{id}`（快照 CAS 二进制流）**语义不同**：后者按 sha256 取已产出二进制。
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: 制品下载描述（含占位 URL）
+          content:
+            application/json:
+              schema: { type: object }
+        "401": { description: 未鉴权 }
+        "404": { description: 制品不存在（not_found） }
+        "503": { description: 制品目录子系统未接入 }
   /api/v1/artifacts/{id}:
     get:
       tags: [artifacts]
@@ -3587,6 +3693,70 @@ components:
         pair_ttl_s: { type: integer, description: 配对码有效期（秒） }
         heartbeat_s: { type: integer, description: 端侧 ping 间隔（秒） }
         offline_after_s: { type: integer, description: 无帧判离线阈值（秒） }
+    DeviceTaskRequest:
+      type: object
+      description: |
+        调试/联调派发请求（`POST /api/v1/devices/tasks`，docs/Agent自驱动联调CLI实施计划.md §3）。
+
+        **刻意没有 `source_trust` 字段**：调用方无法影响结果可信度标注（不变量 I-2）。
+        该字段一旦出现，请求按未知字段拒绝（400）。
+      required: [tool_name]
+      properties:
+        tool_name:
+          type: string
+          description: 工具名（端侧据此分发实现）；必填，空串 → 400
+        args:
+          description: 工具参数，原样透传给端侧；缺省或 `null` 均按「无参数」处理
+          nullable: true
+        device_id:
+          type: string
+          description: 指定执行设备；空 = 由派发器自动挑选在线设备
+        task_id:
+          type: string
+          description: |
+            任务 ID；与 `tool_event_id` **互为兜底且必须一致**（不变量 I-1）。
+            两者都传且不等 → 400（绝不静默择一）；都为空 → 服务端生成 `dbg_` 前缀 ID。
+        tool_event_id:
+          type: string
+          description: 幂等键；与 `task_id` 同上语义
+        run_id:
+          type: string
+          description: 可选归属 Run；调试端点**不校验**其存在性，也不落 tool_event
+        timeout_s:
+          type: integer
+          description: 超时（秒）；0 = 用派发器默认 TaskTTL，上限 300s（超出按 300 截断）
+    DeviceTaskResult:
+      type: object
+      description: |
+        调试派发终态（200）。仅当任务真正由端侧执行并收敛后才返回本结构。
+
+        **I-3**：`degraded == true` 时绝不会走到这里 —— 降级一律返回 5xx
+        （`device.no_online_device`），这是调试端点专用语义。
+      required: [task_id, device_id, status, result, error, source_trust, degraded]
+      properties:
+        task_id:
+          type: string
+          description: 归一后的任务 ID（= tool_event_id）
+        device_id:
+          type: string
+          description: 实际执行设备
+        status:
+          type: string
+          enum: [ok, error, timeout]
+          description: 工具事件终态（model.ToolEventStatus）
+        result:
+          description: 端侧返回的结果 JSON（成功时；失败时可能为 null）
+          nullable: true
+        error:
+          type: string
+          description: 失败原因（成功时为空串）
+        source_trust:
+          type: string
+          enum: [untrusted]
+          description: 恒为 `untrusted`（端侧结果一律不可信，不变量 I-2；只从 TaskResult 透出）
+        degraded:
+          type: boolean
+          description: 恒为 false（为 true 时不会返回 200，见 I-3）
     SessionLease:
       type: object
       description: 会话租约视图（C-6）。无租约 = active=true / epoch=0 / holder=""。

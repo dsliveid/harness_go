@@ -141,6 +141,11 @@ export interface Project {
   constraints: string;
   /** 规划与执行策略（0014 起服务端持久化；此前仅前端 localStorage） */
   plan_mode: PlanModeDTO;
+  /**
+   * 归属工作空间（执行面）ID —— 服务端权威字段。
+   * 空/缺失 = 服务端内置空间（ws-server），由前端按内置空间兜底展示。
+   */
+  workspace_id?: string;
   created_at: number;
   updated_at: number;
   deleted_at?: number;
@@ -745,6 +750,16 @@ export const API_PATHS = {
    */
   deviceEvents: '/api/v1/devices/events',
   /**
+   * 设备任务派发（调试/联调用；docs/Agent自驱动联调CLI实施计划.md §3）。
+   *
+   * **Web 前端不调用它**：这是给 headless 调试 CLI（device-e2e / hd-cli / agent_cli）的入口。
+   * 列在这里仅为与 openapi.yaml / router.go 保持三方一致（contract_test.go 强制一一对应）。
+   *
+   * 要点：审批**同步**判定，只放行只读工具（写类 403 device.approval_required）；
+   * `degraded` 显式 5xx（绝不 200）；`source_trust` 恒 untrusted 且不由请求体传入。
+   */
+  deviceTasks: '/api/v1/devices/tasks',
+  /**
    * 会话列表实时推送（SSE）：首帧 snapshot（全量会话）+ 增量 session.updated /
    * session.removed；**不续传**。
    *
@@ -785,6 +800,9 @@ export const API_PATHS = {
   packageDisable: (id: string) => `/api/v1/packages/${id}/disable`,
   /* B-2：制品下载 / 会话导出 / 全量备份恢复（均为二进制流，不做 JSON 解析） */
   artifact: (id: string) => `/api/v1/artifacts/${id}`,
+  /* 工具分发 P1 发布侧：可发布制品目录（?kind= & ?device_id=）与下载描述 */
+  artifacts: '/api/v1/artifacts',
+  artifactDownloadUrl: (id: string) => `/api/v1/artifacts/${id}/download`,
   /** 会话导出（format=zip → application/zip 流） */
   sessionExport: (sid: string) => `/api/v1/sessions/${sid}/export`,
   /** 全量数据备份（owner 专用，application/zip 流） */
@@ -1432,4 +1450,73 @@ export interface SOPCatalog {
   /** 用户已关闭的规则 ID（硬规则永不出现） */
   disabled: string[];
   plan_mode: PlanMode;
+}
+
+/* ============ 工具分发 P1 发布侧：可发布制品目录 ============ */
+
+/**
+ * 单条可发布制品（`GET /api/v1/artifacts` 的 items 元素）。
+ *
+ * 来源：internal/api/artifact_handler.go:74-97 artifactItemResp（json 标签同名）。
+ *
+ * ⚠️ `action` / `action_known` / `reason` 是**服务端差量结论**
+ * （internal/service/artifact_plan.go::PlanInstall），前端只展示、绝不自行推算。
+ * `action_known=false` 表示「没问过设备」（未传 device_id），不是任何一种安装结论。
+ */
+export interface ArtifactItemDTO {
+  id: string;
+  /** 对齐 toolapi.Kind 词汇表：builtin / mcp / http / package / wasm */
+  kind: string;
+  name: string;
+  version: string;
+  /** 风险级：readonly / write / command（internal/model/model.go:94-100） */
+  risk: string;
+  deps?: string[];
+  /** builtin（随程序发布）/ market（市场包）/ extension（拓展生成） */
+  origin: string;
+  /** 安装方式：随包内置 / 按需下发 */
+  install_mode: string;
+  entrypoint?: string;
+  content_hash?: string;
+  signature?: string;
+  min_host_version?: string;
+  /** 该设备应执行的动作：install / upgrade / skip / blocked（未指定设备时为空串） */
+  action?: string;
+  /** 是否已做过设备差量判定（false 时 action 恒为空，界面必须据此区分「未知」与「无需更新」） */
+  action_known: boolean;
+  /** 服务端给出的可读理由（如「已是最新（v1.2.0）」「依赖未满足：fs_write」） */
+  reason?: string;
+  /** 下载描述端点的相对路径（本服务内，带令牌直连） */
+  download_path: string;
+}
+
+/** `GET /api/v1/artifacts` 响应（artifact_handler.go:100-107）。 */
+export interface ArtifactsResponseDTO {
+  /** 本次差量判定所用设备（空 = 未按设备判定） */
+  device_id: string;
+  /** 是否做过设备差量判定（false 时 items 的 action 恒为空） */
+  checked: boolean;
+  /** 本次请求的 kind 过滤值（空 = 全部） */
+  kind: string;
+  items: ArtifactItemDTO[];
+}
+
+/**
+ * `GET /api/v1/artifacts/{id}/download` 响应（artifact_handler.go:110-125）。
+ *
+ * ⚠️ `placeholder=true` 表示 `url` 是**占位地址**（真实制品存储未接入，
+ * 该路由尚未注册）：界面必须提示「暂不可下载」，绝不能把它当可用地址丢给用户。
+ */
+export interface ArtifactDownloadDTO {
+  id: string;
+  name: string;
+  version: string;
+  content_hash: string;
+  signature: string;
+  /** 制品二进制下载地址（相对路径；placeholder 时不可用） */
+  url: string;
+  /** 预签名有效期（秒）；占位实现返回 0 = 无签名、不过期 */
+  expires_in: number;
+  /** 是否为占位地址（客户端据此提示「暂不可下载」而非硬失败） */
+  placeholder: boolean;
 }

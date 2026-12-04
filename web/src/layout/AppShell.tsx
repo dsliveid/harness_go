@@ -8,6 +8,7 @@ import { Sidebar } from './Sidebar'
 import { TopBar } from './TopBar'
 import { ChatView } from '../features/chat/ChatView'
 import { MarketModal } from '../features/market/MarketPage'
+import { ArtifactsModal } from '../features/artifacts/ArtifactsPage'
 import { ScheduledModal } from '../features/scheduled/ScheduledPage'
 import { SettingsModal } from '../features/settings/SettingsModal'
 import { AdvancedModal } from '../features/settings/AdvancedModal'
@@ -161,6 +162,7 @@ export function AppShell() {
       <AdvancedModal />
       <ScheduledModal />
       <MarketModal />
+      <ArtifactsModal />
       <ToastHost />
       {/* 契约三：客户端壳内的「返回宿主设置」浮标（纯浏览器不渲染）。 */}
       <HostSettingsFab />

@@ -44,6 +44,10 @@ type ChildRunnerOptions struct {
 	Main     *store.MainStore
 	// ToolRefs 工具定义提供者（与 RunService 同一来源，保证子 Run 能调用同样工具）。
 	ToolRefs   func() []prompt.ToolRef
+	// ToolView 工具视图（与 RunService 同一实例）：子 Run 与父 Run 必须看到
+	// **同一份按会话投影的工具清单**，否则「父 Run 说没这个工具、子 Run 却能调」，
+	// 等于绕过需求 2。非 nil 时优先于 ToolRefs（ToolRefs 仅作降级）。
+	ToolView   *ToolView
 	SystemBase string
 	// WorkDir 服务端进程工作目录（与 RunService 同口径；用于未绑定工作区时如实交代边界）。
 	WorkDir string
@@ -256,7 +260,11 @@ func (r *ChildRunner) Spawn(ctx context.Context, req toolapi.SpawnRequest) (tool
 		SOP:        r.currentSOP(wsPath),
 		LockKey:    spawnLockKey(req.SessionID, run.ID),
 	}
-	if r.opts.ToolRefs != nil {
+	if r.opts.ToolView != nil {
+		// 与父 Run 同源：按子会话的归属设备投影（子 Run 的 sessionID 可以是子会话，
+		// 也可能就是父会话 —— 两者都由 ToolView 统一裁决，不在此写第二套规则）。
+		areq.Tools = r.opts.ToolView.RefsOrNone(ctx, sess)
+	} else if r.opts.ToolRefs != nil {
 		areq.Tools = r.opts.ToolRefs()
 	}
 	go func() {

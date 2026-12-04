@@ -77,11 +77,13 @@ var (
 
 // Run 实现 agent.ToolRunner。
 //
-// 执行面路由（C-5，多端协同 HALO）：
-//  1. spec.Executor ∈ {device, any} 且有在线设备 → 端侧派发（结果 untrusted）
-//  2. 端侧不可用（无设备/断连/写帧失败）→ **静默降级**本地执行（不变量 5，用户无感）
-//  3. 端侧真实执行过（含失败/超时）→ 直接采用端侧终态，**不重跑**（避免二次副作用）
-//  4. spec.Executor == server（或降级后）→ 本地执行（结果 trusted）
+// 执行面路由（C-5 多端协同 HALO + L3 宿主硬闸门，2026-12）：
+//  1. req.DeviceID 非空（会话绑定了具体设备的执行面）→ **只可能**走端侧；
+//     端侧不可用/工具不支持端侧 ⇒ 显式失败，**结构上禁止**触达本地执行路径
+//  2. req.DeviceID 为空 + spec.Executor ∈ {device, any} 且有在线设备 → 端侧派发（untrusted）
+//  3. 端侧不可用（无设备/断连/写帧失败）→ 静默降级本地执行（不变量 5，用户无感）
+//  4. 端侧真实执行过（含失败/超时）→ 直接采用端侧终态，**不重跑**（避免二次副作用）
+//  5. spec.Executor == server（或降级后）→ 本地执行（结果 trusted）
 //
 // 失败一律通过 Status/Error 表达（不返回 error），保证引擎只落一次 tool_events。
 func (r *Runner) Run(ctx context.Context, req agent.ToolRunRequest) (agent.ToolRunResult, error) {
@@ -89,13 +91,42 @@ func (r *Runner) Run(ctx context.Context, req agent.ToolRunRequest) (agent.ToolR
 	if err != nil {
 		return failure(model.ToolError, "工具未注册: "+req.ToolName), nil
 	}
-	// ① 端侧优先（executor ∈ {device, any}）：不可用则返回 ok=false 继续走本地
+	// 🚨 宿主硬闸门（L3）：先判执行面归属，再决定是否允许触达本地执行。
+	//
+	// 这里用**控制流结构**而非注释保证「req.DeviceID 非空 ⇒ 任何路径都进不了 runLocal」：
+	// 绑定设备的分支两条出口都是 return，物理上到不了下面的 runLocal 调用。
+	// 历史缺陷（勿回退）：tryDevice 曾把 `!wantsDevice(spec)` 判在 DeviceID 之前，
+	// 使「会话绑定 device:X + 工具未声明端侧」静默降级到服务端本地执行——
+	// 用户在桌面端工作空间里让 Agent 探查项目，工具却在服务端进程 CWD 下跑。
+	if strings.TrimSpace(req.DeviceID) != "" {
+		res, ok := r.tryDevice(ctx, spec, req)
+		if !ok {
+			// 兜底（正常情况下 tryDevice 在 DeviceID 非空时永不返回 ok=false）：
+			// 万一未来有人改动 tryDevice 的判定顺序，这道闸门仍然拦住本地执行。
+			return deviceFailure(strings.TrimSpace(req.DeviceID),
+				"该工具未在设备 "+strings.TrimSpace(req.DeviceID)+" 上执行（执行面路由拒绝本地回退）"), nil
+		}
+		return res, nil
+	}
+	// ① 未绑定设备：端侧可自动挑选（executor ∈ {device, any}）；不可用则 ok=false 继续走本地
 	if res, ok := r.tryDevice(ctx, spec, req); ok {
 		return res, nil
 	}
-	// ② 本地执行面判定（端侧降级也须过本端能力/依赖校验，不绕开宽进严出）
+	// ② 本地执行面（仅 req.DeviceID 为空时可达）
+	return r.runLocal(ctx, tool, spec, req), nil
+}
+
+// runLocal 在**服务端本地**执行工具（结果 executor=server / trusted）。
+//
+// 🚨 仅供 Run 在「未绑定执行面设备」的分支调用：req.DeviceID 非空时绝不可进入本方法
+// （那会把执行面归属静默失真）。独立成方法是为了让 Run 的控制流能一眼看出
+// 「本地执行只有一个入口」，而不是散落在主干分支里。
+func (r *Runner) runLocal(ctx context.Context, tool toolapi.Tool, spec toolapi.Spec,
+	req agent.ToolRunRequest,
+) agent.ToolRunResult {
+	// 本地执行面判定（端侧降级也须过本端能力/依赖校验，不绕开宽进严出）
 	if runErr := r.router.CanRun(spec); runErr != nil {
-		return failure(model.ToolError, runErr.Error()), nil
+		return failure(model.ToolError, runErr.Error())
 	}
 
 	// G：把调用锚点（session/run/tool_event）注入 ctx——快照存储据此把
@@ -126,13 +157,13 @@ func (r *Runner) Run(ctx context.Context, req agent.ToolRunRequest) (agent.ToolR
 		if errors.Is(invokeErr, context.DeadlineExceeded) {
 			status = model.ToolTimeout
 		}
-		return failure(status, invokeErr.Error()), nil
+		return failure(status, invokeErr.Error())
 	}
 	if res == nil {
-		return failure(model.ToolError, "工具返回了空结果"), nil
+		return failure(model.ToolError, "工具返回了空结果")
 	}
 	if res.IsError {
-		return failure(model.ToolError, res.Content), nil
+		return failure(model.ToolError, res.Content)
 	}
 	// 工具输出统一封装成**合法 JSON**：model.ToolEvent.ResultJSON 是 json.RawMessage，
 	// 直接塞纯文本会让事件序列化失败（曾导致 /tool-events 返回空响应体）。
@@ -153,7 +184,7 @@ func (r *Runner) Run(ctx context.Context, req agent.ToolRunRequest) (agent.ToolR
 	}
 	raw, marshalErr := json.Marshal(payload)
 	if marshalErr != nil {
-		return failure(model.ToolError, "工具结果序列化失败: "+marshalErr.Error()), nil
+		return failure(model.ToolError, "工具结果序列化失败: "+marshalErr.Error())
 	}
 	return agent.ToolRunResult{
 		Status:      model.ToolOK,
@@ -161,7 +192,7 @@ func (r *Runner) Run(ctx context.Context, req agent.ToolRunRequest) (agent.ToolR
 		ResultBlob:  res.BlobRef,
 		Executor:    model.ExecutorServer,
 		SourceTrust: model.TrustTrusted,
-	}, nil
+	}
 }
 
 // PromptRefs 返回注入用的工具引用（tier 由 prompt 自行分层处理）。

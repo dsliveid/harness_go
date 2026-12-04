@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"harness-go/internal/api"
+	"harness-go/internal/approval"
 	"harness-go/internal/auth"
 	"harness-go/internal/device"
 	"harness-go/internal/observ"
@@ -19,16 +20,17 @@ import (
 // ============ 自包含服务端装配 ============
 //
 // 为什么自包含而不是「连已启动的服务端」：
-//  1. 服务端目前**没有**触发任务的 HTTP 端点（dispatcher.Dispatch 只在单测里被调用），
-//     而本脚本的核心目标正是「派发 → 端侧执行 → 回执收敛」这一段，只能由进程内直接调
-//     Dispatcher 才能跑通 —— 因此必须有进程内装配。
-//  2. 一条 `go run ./cmd/device-e2e` 就能跑，不需要用户先起服务端、先建库、先开 devices.enabled，
+//  1. 一条 `go run ./cmd/device-e2e` 就能跑，不需要用户先起服务端、先建库、先开 devices.enabled，
 //     联调门槛最低（失败是脚本自己的问题，不是环境问题）。
-//  3. 装配全部走**真实实现**（真实 sqlite 临时库、真实 api.NewRouter + 中间件链、真实 Gateway、
+//  2. 装配全部走**真实实现**（真实 sqlite 临时库、真实 api.NewRouter + 中间件链、真实 Gateway、
 //     真实 Dispatcher），只有「数据目录」是临时的，因此断言仍然是对生产代码的断言，
 //     不是对测试替身的断言。
 //
-// 代价：外部（真服务端）模式拿不到派发能力，所以 -external 只跑到握手/心跳（见 main.go）。
+// ② 派发通道的现状（2026-12 起变了，旧注释已作废）：
+// 服务端现在**已有**调试派发端点 `POST /api/v1/devices/tasks`（internal/api/device_tasks_handler.go），
+// 因此 `[6]` 步优先走 HTTP，外部模式也能跑派发段。自包含模式保留的原因只剩「便利性」：
+// 一条 `go run` 就能跑，不必要求用户先启动服务端；同时它也提供进程内 Dispatcher，
+// 作为「连到旧版本服务端（404/501）」时的降级通道（见 dispatch.go）。
 
 // serverOptions 装配参数（默认值对齐 config.Devices 默认：heartbeat 15s / offline 45s / pair_ttl 120s）。
 type serverOptions struct {
@@ -117,6 +119,8 @@ func startHarnessServer(opts serverOptions) (hsrv *harnessServer, err error) {
 		OfflineAfter: opts.OfflineAfter,
 		OnOnline:     devSvc.MarkOnline,
 		OnHeartbeat:  devSvc.RecordHeartbeat,
+		// 与生产装配同构：hello 上报的全量清单落工具投影（P0 投影修复）。
+		OnCapabilities: devSvc.ReplaceCapabilitiesFromHello,
 		OnOffline: func(ctx context.Context, deviceID string) {
 			devSvc.MarkOffline(ctx, deviceID)
 			if disp != nil {
@@ -149,14 +153,21 @@ func startHarnessServer(opts serverOptions) (hsrv *harnessServer, err error) {
 
 	// ⑤ 真实路由 + 真实中间件链（Auth / RateLimit / AccessLog 全在），
 	//    这样「配对端点需用户令牌」「pair / ws 免登录」这两条契约都被真实验证。
+	//
+	// 调试派发端点（POST /api/v1/devices/tasks）的三个端口也在此装配：
+	// 缺任一必需端口（DeviceTask / ApprovalGate）端点会 fail-closed 返回 503 device.disabled，
+	// 那样 [6] 就走不了 HTTP 分支 —— 这正是必须在此处显式接线的原因。
 	router := api.NewRouter(api.Deps{
-		Version:     "device-e2e",
-		Log:         observ.NewLogger("error", "text", os.Stderr),
-		Devices:     devSvc,
-		DeviceWS:    gw,
-		Auth:        authSvc,
-		AuthConfig:  api.AuthConfig{SessionTTL: time.Hour},
-		VerifyToken: authSvc.VerifyToken,
+		Version:      "device-e2e",
+		Log:          observ.NewLogger("error", "text", os.Stderr),
+		Devices:      devSvc,
+		DeviceWS:     gw,
+		Auth:         authSvc,
+		AuthConfig:   api.AuthConfig{SessionTTL: time.Hour},
+		VerifyToken:  authSvc.VerifyToken,
+		DeviceTask:   disp,
+		ToolRisk:     e2eToolRisk,
+		ApprovalGate: approval.NewGate(approval.DefaultTimeout),
 	})
 
 	// httptest 默认监听 127.0.0.1（**不是 localhost**，与项目约定一致）

@@ -1,4 +1,4 @@
-package service
+﻿package service
 
 // 项目地基自检（阶段三）：SessionService.Create 的权限裁决链 + ProjectService 校验语义。
 // 裁决优先级：显式 access_mode > 项目 default_access_mode（新建时快照）> repo 层 confirm 兜底。
@@ -33,7 +33,7 @@ func newProjectTestEnv(t *testing.T) (*ProjectService, *SessionService, *store.M
 func TestSessionCreateAccessModeExplicitWins(t *testing.T) {
 	ctx := context.Background()
 	projSvc, sessSvc, main := newProjectTestEnv(t)
-	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "confirm")
+	p, err := projSvc.Create(ctx, "项目A", `D:\a`, "confirm", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestSessionCreateAccessModeExplicitWins(t *testing.T) {
 func TestSessionCreateInheritsProjectDefault(t *testing.T) {
 	ctx := context.Background()
 	projSvc, sessSvc, main := newProjectTestEnv(t)
-	p, err := projSvc.Create(ctx, "项目B", `D:\b`, "full")
+	p, err := projSvc.Create(ctx, "项目B", `D:\b`, "full", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestSessionCreateRejectsBadInput(t *testing.T) {
 func TestSessionSetProject(t *testing.T) {
 	ctx := context.Background()
 	projSvc, sessSvc, main := newProjectTestEnv(t)
-	p, err := projSvc.Create(ctx, "项目C", `D:\c`, "")
+	p, err := projSvc.Create(ctx, "项目C", `D:\c`, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,10 +152,10 @@ func TestSessionSetProject(t *testing.T) {
 func TestProjectServiceValidation(t *testing.T) {
 	ctx := context.Background()
 	projSvc, _, _ := newProjectTestEnv(t)
-	if _, err := projSvc.Create(ctx, "", "", ""); !isInvalidArg(t, err) {
+	if _, err := projSvc.Create(ctx, "", "", "", ""); !isInvalidArg(t, err) {
 		t.Fatalf("name/path 皆空应 invalid_argument，得到 %v", err)
 	}
-	p, err := projSvc.Create(ctx, "", `D:\ws\my-proj`, "")
+	p, err := projSvc.Create(ctx, "", `D:\ws\my-proj`, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestProjectServiceValidation(t *testing.T) {
 	if p.DefaultAccessMode != "confirm" {
 		t.Fatalf("空权限应回落 confirm，得到 %q", p.DefaultAccessMode)
 	}
-	if _, err := projSvc.Create(ctx, "x", "", "yolo"); !isInvalidArg(t, err) {
+	if _, err := projSvc.Create(ctx, "x", "", "yolo", ""); !isInvalidArg(t, err) {
 		t.Fatalf("非法 default_access_mode 应 invalid_argument，得到 %v", err)
 	}
 	// Update：PATCH 语义——nil = 不修改；pinned 用指针传入即覆盖

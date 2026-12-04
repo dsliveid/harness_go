@@ -440,11 +440,33 @@ func run() error {
 	// 核心 SOP（agent-core）：出厂内置（embed）+ 运行时覆盖（data/sop）。
 	// 每 Run 动态读取 → 界面改完下一轮即生效，无需重启/重编译。
 	sopSvc := service.NewSOPService(dataDir, cfg.SOP.CoreMaxTokens)
+	// ⑦'' 工具视图（需求 2）：按会话归属设备投影工具清单的唯一入口。
+	//
+	// 为什么在这里构造：它必须被**父子 Run 共用同一实例**（子 Run 若另建一份，
+	// 父子看到的工具集就可能漂移），且必须晚于 toolRunner（基线提供者）与 mainStore。
+	//
+	// serverOnly 判据：toolapi.Spec.Executor == ExecutorServer（即「服务端专属」，
+	// 端侧没有对应实现，如 spawn_subagent / generate_image / browser 等）。
+	// 用注入闭包而非让 service 直接依赖 tools 包，避免循环依赖。
+	serverOnlyTool := func(name string) bool {
+		for _, sp := range toolRunner.Specs() {
+			if sp.Name == name {
+				return sp.Normalized().Executor == toolapi.ExecutorServer
+			}
+		}
+		return false
+	}
+	toolView := service.NewToolView(service.ToolViewOptions{
+		Main:       mainStore,
+		BaseRefs:   toolRunner.PromptRefs,
+		ServerOnly: serverOnlyTool,
+	})
 	childRunner := service.NewChildRunner(service.ChildRunnerOptions{
 		Sessions:   sessionStore,
 		Engine:     engine,
 		Main:       mainStore,
 		ToolRefs:   toolRunner.PromptRefs,
+		ToolView:   toolView,
 		SystemBase: defaultSystemBase,
 		WorkDir:    workDir,
 		// G：项目级 SOP 动态源，按**会话工作区**读取（每轮重读 → 改完即生效）。
@@ -547,6 +569,10 @@ func run() error {
 		RulesFunc: sopSvc.BindRules(),
 		// 每轮重新取工具定义：PATCH /tools/tiers 改档后下一轮对话即生效
 		ToolRefs: toolRunner.PromptRefs,
+		// 🔴 工具视图（需求 2）：与子 Run **共用同一实例**，按会话归属设备投影。
+		// RunService 在 CreateRunWithSystem 内以 sess 调用 RefsForSession →
+		// 客户端空间的对话只看到该设备实际已装的工具 + 服务端专属工具。
+		ToolView: toolView,
 		// B-3：审批决策端点需经同一闸门提交（引擎在此登记待决项）
 		Gate: gate,
 		// D-2：动态工具检索 —— deferred 档平时只进索引（~18 token/条），
@@ -785,6 +811,11 @@ func run() error {
 			// 心跳只刷新 last_seen，**不广播**（否则每 15s 刷屏一次无意义事件）。
 			deviceState.Touch(deviceID)
 		},
+		// 端侧 hello 上报的**全量**已装清单 → 整份覆盖工具投影（P0 投影修复）。
+		// 之前 hello 的 capabilities 被整份丢弃，运行期安装变化无法同步到服务端。
+		OnCapabilities: func(octx context.Context, deviceID string, caps []model.Capability) {
+			deviceSvc.ReplaceCapabilitiesFromHello(octx, deviceID, caps)
+		},
 		OnOffline: func(octx context.Context, deviceID string) {
 			deviceSvc.MarkOffline(octx, deviceID)
 			deviceState.MarkOffline(deviceID)
@@ -832,6 +863,17 @@ func run() error {
 			Log:     logger,
 			Hub:     deviceHub,
 			TaskTTL: deviceSvc.TaskTTL(),
+			// P3-3 派发闸门：把「该设备装了哪些工具」注入派发器，让候选集按已装工具过滤。
+			//
+			// 数据源就是 DeviceService.PluginKeys（与工具注入侧 service.ToolView 同源，
+			// 都读 capabilities 表里 plugin:* 投影），保证「模型看到的工具清单」与
+			// 「派发器允许派的工具清单」是同一份事实，不会出现互相矛盾的缝隙。
+			//
+			// 为什么不注入就退回不过滤：DeviceTools==nil 是既有测试/device-e2e 的默认
+			// 形态（那套脚手架不起 DB），保持「只看在线」的老语义才不会大面积回归。
+			DeviceTools: func(dctx context.Context, deviceID string) ([]string, error) {
+				return deviceSvc.PluginKeys(dctx, deviceID)
+			},
 		})
 		// L1：客户端宿主目录列举 RPC（独立于任务派发链路，不落 tool_event）
 		devicePathQuery = device.NewPathQuery(deviceHub, logger)
@@ -886,6 +928,26 @@ func run() error {
 			"会话项目目录可指向服务端主机任意位置，文件读写与命令执行面已放开，请确认部署形态为单机自用")
 	}
 
+	// 调试/联调派发端点（POST /api/v1/devices/tasks）的派发端口。
+	//
+	// 必须显式判空后再转接口：*device.Dispatcher 为 nil 时若直接赋给接口，
+	// 会得到「非 nil 接口持有 nil 指针」，handler 的 fail-closed 检查会失效并在调用时 panic。
+	var deviceTaskPort api.DeviceTaskDispatcher
+	if deviceDispatcher != nil {
+		deviceTaskPort = deviceDispatcher
+	}
+
+	// 制品二进制存储（P1 发布侧 B1）：<dataDir>/artifacts/<kind>/<name>/<version>/pkg.zip。
+	// 路径拼接与穿越校验的唯一实现在 service.ArtifactStorage，下载端点与启动登记共用同一套规则。
+	artifactStorage := service.NewArtifactStorage(dataDir)
+	artifactCatalog := service.NewArtifactCatalogService(mainStore)
+	// 启动期自动登记器（B2）：把磁盘上已发布的 pkg.zip 幂等登记进 artifacts 表。
+	artifactRegistry := service.NewArtifactRegistry(service.ArtifactRegistryOptions{
+		Catalog: artifactCatalog,
+		Storage: artifactStorage,
+		Log:     logger,
+	})
+
 	httpHandler := api.NewRouter(api.Deps{
 		Version:     version,
 		Log:         logger,
@@ -907,26 +969,36 @@ func run() error {
 		Market:      marketSvc,
 		Rollback:    rollbackSvc,
 		Artifacts:   service.NewArtifactService(service.ArtifactServiceOptions{DataDir: dataDir}),
-		Bundles:     bundleSvc,
-		Backups:     service.NewBackupService(service.BackupServiceOptions{DataDir: dataDir}),
-		Webhooks:    webhookSvc,
-		OpenAI:      openaiSvc,
-		Projects:    service.NewProjectService(mainStore),
-		Workspaces:  service.NewWorkspaceService(mainStore, deviceHub).WithSessionStore(sessionStore),
-		SOP:         sopSvc,
-		FSRoots:     fsRoots,
+		// 制品目录（P1 发布侧）：可下发清单真源，与上面的 CAS 制品下载是两件事。
+		ArtifactCatalog: artifactCatalog,
+		// 制品二进制存储（<dataDir>/artifacts/.../pkg.zip）：下载端点从这里取真实字节流。
+		ArtifactStorage: artifactStorage,
+		Bundles:         bundleSvc,
+		Backups:         service.NewBackupService(service.BackupServiceOptions{DataDir: dataDir}),
+		Webhooks:        webhookSvc,
+		OpenAI:          openaiSvc,
+		Projects:        service.NewProjectService(mainStore),
+		Workspaces:      service.NewWorkspaceService(mainStore, deviceHub).WithSessionStore(sessionStore),
+		SOP:             sopSvc,
+		FSRoots:         fsRoots,
 		// L1 客户端宿主目录列举：Hub 判在线、PathQuery 派发、能力协商拦住未升级客户端。
-		Hub:        deviceHub,
-		PathQuery:  devicePathQuery,
+		Hub:       deviceHub,
+		PathQuery: devicePathQuery,
 		DeviceCapabilities: func(ctx context.Context, deviceID string) ([]model.Capability, error) {
 			return mainStore.Capabilities().ListByDevice(ctx, deviceID)
 		},
 		DeviceWS:    deviceWSHandler(deviceGateway),
 		DeviceState: deviceState,
+		// 调试/联调派发端点：派发端口 + 风险查询 + 审批闸门（复用产品侧同一 Gate 实例，
+		// 只用 Evaluate 同步判定，绝不 Register/Await）。
+		// 三者任一为 nil 时端点的行为见 internal/api/device_tasks_handler.go 头注释。
+		DeviceTask:   deviceTaskPort,
+		ToolRisk:     toolRunner.Risk,
+		ApprovalGate: gate,
 		// 会话列表级 SSE 总线（各端对话列表与状态实时刷新）。
 		SessionEvents: sessionEvents,
-		Bus:         bus,
-		Auth:        authSvc,
+		Bus:           bus,
+		Auth:          authSvc,
 		AuthConfig: api.AuthConfig{
 			SSOEnabled:   cfg.Auth.SSOEnabled,
 			SSOMode:      string(cfg.Auth.SSOMode),
@@ -944,6 +1016,39 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		// WriteTimeout 保持 0：SSE 长连接需要
 	}
+
+	// 制品目录启动自动登记（B2）：异步执行，不阻塞 HTTP 启动。
+	//
+	// 为什么异步：制品包可能是几十 MB 的 zip，逐条算 sha256 + 落库在冷盘上可达秒级，
+	// 让它的耗时计入「服务端起不来」是不可接受的。为什么不用后台定时器：
+	// 发布流程是「拷包 → 重启/手动登记」，启动这一遍足够；重复启动天然幂等。
+	// 失败只记日志，绝不中断启动（缺产物目录是常态）。
+	go func() {
+		scanStart := time.Now()
+		res, sErr := artifactRegistry.Scan(ctx)
+		if sErr != nil {
+			logger.Warn("制品目录自动登记未完成", "err", sErr,
+				"scanned", res.Scanned, "registered", res.Registered,
+				"skipped", res.Skipped, "failed", res.Failed,
+				"metadata_rejected", res.MetadataRejected)
+			return
+		}
+		if res.Scanned == 0 && res.Missing == 0 {
+			logger.Debug("制品目录自动登记：未发现可发布制品", "root", artifactStorage.Root())
+			return
+		}
+		logger.Info("制品目录自动登记完成",
+			"root", artifactStorage.Root(),
+			"scanned", res.Scanned,
+			"registered", res.Registered,
+			"skipped", res.Skipped,
+			"failed", res.Failed,
+			// 缺 risk / 缺签名 / 元数据损坏而拒绝登记的条件数（⊆ failed）。
+			// 独立曝光是因为处置动作不同：要发布方补元数据重打包，而不是查数据库。
+			"metadata_rejected", res.MetadataRejected,
+			"missing_pkg", res.Missing,
+			"elapsed_ms", time.Since(scanStart).Milliseconds())
+	}()
 
 	// ⑫ 启动
 	// 监听口径（2026-11 起）：默认 0.0.0.0:5611（局域网开箱可访问，用户明确要求）。

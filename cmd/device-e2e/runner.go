@@ -44,9 +44,32 @@ import (
 type runnerFlags struct {
 	// BinPath 显式指定的二进制路径（-runner-bin）。为空时自动探测。
 	BinPath string
+	// CliBinPath 显式指定的 **hd-cli** 二进制路径（-cli-bin）。
+	// 非空即选中 hd-cli 端侧模式（等价于 -runner-backend cli）。
+	CliBinPath string
+	// Backend 端侧实现选择："host"（默认，hd-host --runner）/"cli"（hd-cli 长驻）。
+	Backend string
 	// Dev 是否尝试给二进制传 --dev（允许 ws:// 明文连接本地服务端）。
 	// 本地自包含服务端是 http://127.0.0.1:PORT，实际是 ws://，必须放行非 TLS。
 	Dev bool
+}
+
+// 端侧实现常量（-runner-backend 的取值）。
+const (
+	// backendHost 默认：单包 hd-host 通过 `--runner` 自派生为端侧进程，auth 经 stdin 下发。
+	backendHost = "host"
+	// backendCLI hd-cli：无窗口长驻 CLI，令牌只从 --token-file 读，不读 stdin。
+	backendCLI = "cli"
+)
+
+// useCLIRunner 判定本次是否走 hd-cli 端侧模式。
+//
+// 判定口径（刻意的保守）：**必须显式选择**才切到 hd-cli ——
+// `-runner-backend cli` 或给了 `-cli-bin`。仅设置 `HD_CLI_BIN` 环境变量**不会**改变默认行为，
+// 因为「默认行为零变化」是本任务的红线：机器上恰好有 hd-cli 不该让默认的
+// `go run ./cmd/device-e2e -mode runner` 悄悄换掉被测端侧。
+func (f runnerFlags) useCLIRunner() bool {
+	return f.Backend == backendCLI || strings.TrimSpace(f.CliBinPath) != ""
 }
 
 // ============ ① 二进制探测 ============
