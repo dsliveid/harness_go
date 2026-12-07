@@ -56,6 +56,17 @@ type ChatRequest struct {
 	Temperature *float64
 	MaxTokens   int
 	Stream      bool
+	// SessionID 服务会话 ID（会话路由 ID，逐请求携带）。
+	//
+	// 与适配器实例级 SessionID（OpenAICompatConfig.SessionID）的关系：
+	//   - 非空 → **以它为准**发出 x-opencode-session / x-session-id；
+	//   - 空   → 回落实例级值（适配器构造时随机生成，兼容既有调用方）。
+	//
+	// 为什么必须是「请求级」：provider 按厂商+模型缓存复用，实例级 ID 会让
+	// 同一厂商下的**所有会话共用一个路由键**，据此做缓存亲和/路由的网关
+	// （opencode zen 等）就无法把不同会话区分到各自节点，前缀缓存命中率归零。
+	// 对齐桌面端 llm.rs：每次 Agent 请求都透传真实会话 ID。
+	SessionID string
 	// ExtraBody 允许透传厂商特有字段（如 reasoning_effort）
 	ExtraBody map[string]any
 }

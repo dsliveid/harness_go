@@ -235,7 +235,7 @@ function StatusText({ w }: { w: Workspace }) {
   if (w.deviceMissing) {
     return (
       <span className="text-danger/90 inline-flex items-center gap-0.5">
-        <WifiOff size={9} />设备已删除
+        <WifiOff size={9} />设备已不存在
       </span>
     )
   }

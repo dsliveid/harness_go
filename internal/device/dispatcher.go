@@ -100,6 +100,13 @@ type TaskRequest struct {
 	DeviceID string
 	// Timeout 覆盖默认 TaskTTL（0 = 用 Dispatcher 配置值）。
 	Timeout time.Duration
+	// WorkspaceRoot 会话工作区根（**端侧机器上的**绝对路径，由执行面路由解析后透传）。
+	//
+	// 仅作为端侧 glob/grep 的**默认扫描基准**（模型未显式传 path 时使用），
+	// 🚨 绝不是端侧白名单授权：归属判定仍由端侧 Policy 三闸负责，
+	// 服务端只保证形状合法（绝对路径、无 ".." 段），绝不跨机 stat。
+	// 为空 = 不下发（omitempty 使旧端侧可原样解析）。
+	WorkspaceRoot string
 	// OnProgress 进度回调（可选；为 nil 时用 Dispatcher 级回调）。
 	OnProgress func(TaskProgressPayload)
 }
@@ -384,6 +391,9 @@ func (d *Dispatcher) sendToCandidates(ctx context.Context, task *pendingTask, re
 			Args:        req.Args,
 			Deadline:    task.deadline.UnixMilli(),
 			Attempt:     attempt,
+			// 会话工作区根按原样透传（已由执行面路由做过形状校验），
+			// 为空则 omitempty 不出现该键 → 旧端侧/旧服务端双向兼容。
+			WorkspaceRoot: req.WorkspaceRoot,
 		})
 		// 信封层也带 run_id（协议形状已冻结，两处冗余便于端侧路由）
 		env.RunID = req.RunID

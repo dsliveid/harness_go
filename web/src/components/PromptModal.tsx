@@ -99,7 +99,7 @@ export function PromptModal({
                       variant="soft"
                       className="shrink-0"
                       disabled={!!browseDisabledReason || !browseHost}
-                      title={browseDisabledReason || '在服务端工作区中选择目录'}
+                      title={browseDisabledReason || `在「${browseHostLabel ?? '当前工作空间'}」中选择目录`}
                       onClick={() => setBrowseOpen(true)}
                     >
                       <FolderSearch size={13} />

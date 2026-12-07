@@ -262,6 +262,8 @@ function toErr(e: unknown): { message: string; code: string } {
  *                         `fs.host_unsupported`），故文案前置两条出路：重试 / 升级或手填；
  *  - `fs.host_unsupported` 设备未申报能力或客户端未实现 —— **不可重试**；
  *  - `fs.host_offline`    设备不在线 —— 等上线再重试；
+ *  - `fs.invoke_cancelled` 调用被中断（取消/设备离线自动中断）—— **不可重试**，
+ *                         语义与 `fs.host_timeout` 相反（那是「设备慢」，这是「已确定不做」）；
  *  - `fs.path_denied`     越界或无权限；
  *  - `fs.path_not_found`  路径不存在或不是目录。
  * 未识别的 code 不出补充说明（仅展示服务端 message），避免臆造。
@@ -287,6 +289,15 @@ function FsErrorHint({ code }: { code: string }) {
     return (
       <div className="text-inkdim mt-1">
         该工作区绑定的设备当前不在线，无法列举其目录。请先启动并连接桌面端，待其上线后再刷新；也可以直接手动填写路径。
+      </div>
+    )
+  }
+  if (code === 'fs.invoke_cancelled') {
+    return (
+      <div className="text-inkdim mt-1">
+        本次调用已中断——对话被取消，或该设备已离线。
+        <br />
+        这不是超时，<strong>直接重试同一操作无效</strong>：请先确认桌面端已重新上线，再重新发起操作。
       </div>
     )
   }

@@ -28,9 +28,12 @@ type OpenAICompatConfig struct {
 	BaseDelay         time.Duration     // 默认 500ms
 	FirstTokenTimeout time.Duration     // 默认 60s；0 表示不限制
 	ExtraHeaders      map[string]string // 额外请求头（如厂商要求的版本头），可覆盖内置会话头
-	// SessionID 会话路由 ID（随 chat 请求以 x-opencode-session / x-session-id 头发送）。
+	// SessionID 会话路由 ID 的**实例级兜底值**（随 chat 请求以 x-opencode-session / x-session-id 头发送）。
 	// opencode zen 等网关强制要求该头做路由（缺失直接 400 MissingSessionID）；
 	// 对不认识的厂商无副作用。为空自动生成 sess-<32hex>（对齐桌面端 llm.rs）。
+	//
+	// ⚠️ 真正按会话分桶应走 ChatRequest.SessionID（请求级优先于本字段）：
+	// provider 按厂商+模型缓存复用，只靠实例级值会让所有会话共用一个路由键。
 	SessionID string
 }
 
@@ -290,11 +293,22 @@ func (p *OpenAICompat) ChatStream(ctx context.Context, req ChatRequest) (Stream,
 	if err != nil {
 		return nil, err
 	}
-	resp, err := p.doWithRetry(ctx, body)
+	resp, err := p.doWithRetry(ctx, body, p.sessionIDFor(req))
 	if err != nil {
 		return nil, err
 	}
 	return newOpenAIStream(resp, p.firstTokenTimeout), nil
+}
+
+// sessionIDFor 裁决本次请求实际使用的会话路由 ID（请求级优先，空则回落实例级）。
+//
+// 这是「服务会话 ID」透传的唯一裁决点：请求级 ID 让每个会话拥有独立路由键，
+// 实例级 ID 只作兼容兜底（老调用方不传时行为与改造前完全一致）。
+func (p *OpenAICompat) sessionIDFor(req ChatRequest) string {
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		return sid
+	}
+	return p.sessionID
 }
 
 // ============ 请求构建 ============
@@ -393,7 +407,7 @@ func (p *OpenAICompat) buildBody(req ChatRequest) ([]byte, error) {
 
 // ============ 请求发送与重试 ============
 
-func (p *OpenAICompat) doWithRetry(ctx context.Context, body []byte) (*http.Response, error) {
+func (p *OpenAICompat) doWithRetry(ctx context.Context, body []byte, sessionID string) (*http.Response, error) {
 	var lastErr *Error
 	for attempt := 0; attempt <= p.maxRetries; attempt++ {
 		if attempt > 0 {
@@ -403,7 +417,7 @@ func (p *OpenAICompat) doWithRetry(ctx context.Context, body []byte) (*http.Resp
 			case <-time.After(p.backoff(attempt, lastErr)):
 			}
 		}
-		resp, err := p.send(ctx, body)
+		resp, err := p.send(ctx, body, sessionID)
 		if err != nil {
 			le := AsError(err)
 			if !le.Retryable() {
@@ -432,7 +446,7 @@ func (p *OpenAICompat) doWithRetry(ctx context.Context, body []byte) (*http.Resp
 	return nil, lastErr
 }
 
-func (p *OpenAICompat) send(ctx context.Context, body []byte) (*http.Response, error) {
+func (p *OpenAICompat) send(ctx context.Context, body []byte, sessionID string) (*http.Response, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, WrapError(err, ErrKindBadRequest, 0, "构造请求失败")
@@ -440,9 +454,11 @@ func (p *OpenAICompat) send(ctx context.Context, body []byte) (*http.Response, e
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
 	// 会话路由头（对齐桌面端 llm.rs）：opencode zen 等网关强制要求，其余厂商忽略不碍事；
+	// sessionID 由 ChatStream 裁决（请求级优先，空则回落实例级）——这样同一 provider
+	// 实例上并发的不同会话各自带自己的会话 ID，网关缓存亲和才会正确分桶。
 	// 放在 ExtraHeaders 之前，允许 ExtraHeaders 按厂商覆盖
-	httpReq.Header.Set("x-opencode-session", p.sessionID)
-	httpReq.Header.Set("x-session-id", p.sessionID)
+	httpReq.Header.Set("x-opencode-session", sessionID)
+	httpReq.Header.Set("x-session-id", sessionID)
 	if p.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}

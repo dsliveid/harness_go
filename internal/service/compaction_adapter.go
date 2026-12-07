@@ -36,8 +36,11 @@ import (
 type CompactionAdapter struct {
 	// Sessions 会话库（按 sessionID 定位压缩表所在库）。
 	Sessions *store.SessionStore
-	// SummarizerFor 返回摘要器。入参为会话绑定的 model_ref（由引擎提供）。
-	SummarizerFor func(ctx context.Context, modelRef string) compact.Summarizer
+	// SummarizerFor 返回摘要器。入参为会话 ID 与会话绑定的 model_ref（均由引擎提供）。
+	//
+	// 会话 ID 必传：摘要请求同样要带服务会话 ID 做网关路由/缓存亲和，
+	// 否则同一会话的正文轮与摘要轮会落到不同路由桶（缓存命中率被人为砍掉一半）。
+	SummarizerFor func(ctx context.Context, sessionID, modelRef string) compact.Summarizer
 	// Now 时钟注入（测试用）；nil 时用 time.Now。
 	Now func() int64
 }
@@ -60,7 +63,7 @@ func (a *CompactionAdapter) service(ctx context.Context, sessionID, modelRef str
 		return nil, fmt.Errorf("service: 压缩适配器缺少会话库")
 	}
 	st := newSessionCompactionStore(a.Sessions, sessionID)
-	sm := a.SummarizerFor(ctx, modelRef)
+	sm := a.SummarizerFor(ctx, sessionID, modelRef)
 	if sm == nil {
 		return nil, fmt.Errorf("service: 无可用摘要器")
 	}
@@ -126,6 +129,8 @@ func isNoopCompactionError(err error) bool {
 type LLMSummarizer struct {
 	Provider llm.Provider
 	Model    string
+	// SessionID 服务会话 ID：摘要请求与正文请求共用同一路由桶（网关缓存亲和）。
+	SessionID string
 	// MaxTokens 摘要输出上限（摘要本身就该短，硬限避免模型长篇大论）。
 	MaxTokens int
 }
@@ -145,7 +150,8 @@ func (s *LLMSummarizer) Summarize(ctx context.Context, prompt string) (string, e
 		maxTokens = 2048
 	}
 	stream, err := s.Provider.ChatStream(ctx, llm.ChatRequest{
-		Model: s.Model,
+		Model:     s.Model,
+		SessionID: s.SessionID,
 		Messages: []llm.Message{
 			{Role: llm.RoleUser, Content: prompt},
 		},

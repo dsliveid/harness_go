@@ -151,9 +151,11 @@ export function WorkspacePanel() {
       <div className="rounded-xl border border-edge bg-panel2/50 p-3 text-[12px] text-inkfaint leading-relaxed space-y-1">
         <div>· 工作空间与设备<b className="text-inkdim">严格一对一</b>：一台设备只能被一个空间占用。</div>
         <div>· 配对设备时服务端会<b className="text-inkdim">自动创建</b>该设备的工作空间。</div>
+        <div>· 设备解绑后，其工作空间会<b className="text-inkdim">自动解除归属</b>，可重新绑定其他设备或移除。</div>
         <div>· <span className="text-inkdim">服务端工作空间</span>为内置空间，执行面恒为服务端本身，不可绑定/解绑设备、不可移除。</div>
         <div>· 已绑定设备的空间<b className="text-inkdim">不可移除</b>，需先解绑归属。</div>
         <div>· 解绑后该空间仍可对话，但<b className="text-inkdim">失去工具执行能力</b>。</div>
+        <div>· 重新配对设备时可在「设备」面板的配对码处<b className="text-inkdim">直接选择</b>该空间，原有会话与项目全部保留。</div>
       </div>
 
       <div className="space-y-2">
@@ -329,7 +331,8 @@ export function WorkspacePanel() {
             <div className="flex items-start gap-1.5 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-2 text-[11.5px] text-warn">
               <AlertTriangle size={12} className="shrink-0 mt-0.5" />
               <span>
-                该设备已{unbindWs?.deviceMissing ? '被删除' : '解绑'}。解绑归属后即可移除本工作空间。
+                该设备已{unbindWs?.deviceMissing ? '不存在' : '解绑'}。设备解绑或删除都会<b className="text-ink">自动释放</b>本空间的归属，
+                「解绑归属」仅用于清理历史遗留数据；解绑即可移除本工作空间。
               </span>
             </div>
           ) : null}
@@ -402,18 +405,22 @@ function DeviceBindingLine({ w, isBuiltin }: { w: Workspace; isBuiltin: boolean 
     )
   }
   if (w.deviceMissing) {
+    // 历史脏数据分支：自「解绑即释放归属」上线后，Revoke / RevokeSelf / 物理删除
+    // 三条路径都会清空 device_id，正常流程不会再产出 deviceMissing。
+    // 仍保留此分支，是为早期版本遗留的空间兜底（服务端仍会算 missing），
+    // 文案也仍给出逃生路径，而不是让用户面对一个永远删不掉的僵尸空间。
     return (
       <div className={cn(base, 'text-danger/90')}>
         <AlertTriangle size={9} />
-        <span>绑定的设备已被删除 — 需解绑归属后重新配对</span>
+        <span>绑定的设备已不存在（历史数据）— 点「解绑归属」即可释放</span>
       </div>
     )
   }
   if (w.deviceRevoked) {
     return (
-      <div className={cn(base, 'text-danger/90')}>
+      <div className={cn(base, 'text-warn/90')}>
         <AlertTriangle size={9} />
-        <span>绑定的设备已解绑 — 需解绑归属后重新配对</span>
+        <span>绑定的设备已解绑 — 归属已自动释放，可重新绑定设备或移除</span>
       </div>
     )
   }

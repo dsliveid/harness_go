@@ -143,6 +143,20 @@ type createSessionReq struct {
 	// ProjectDir 是**项目目录**（磁盘落盘路径），不是工作空间！
 	// 原名 WorkspacePath（术语治理 0013 更名）；与 WorkspaceID（执行面归属）完全无关。
 	// 术语定义见 docs/术语表-工作空间与项目目录.md。
+	//
+	// ⚠️ 设备空间（workspace.kind != server）下本字段**不生效**：设备端的沙箱根由
+	// 端侧应用经 reload_policy 本地下发，服务端的 project_dir 传不到端侧，也不参与
+	// 执行根解析（internal/service/execution_root.go::ResolveExecutionRoot 对设备空间
+	// 直接返回空根，不 stat、不报错）。设备空间的项目目录选择见
+	// docs/工具执行面与跨端能力分层决策.md §D3-C，完整语义见
+	// docs/D1-D3-执行面归属与项目目录实施方案.md §2。
+	//
+	// 🚨 本接口层对 project_dir **不做任何校验**（不 stat、不查 fs_roots 白名单），
+	// 这是设计要求而非遗漏（D3-C / F3.2）：
+	//   - 设备空间的形态校验（绝对路径形态 / 无 .. 段 / 无 NUL 字节）在
+	//     internal/service/session_service.go::Create 里做，因为**最终归属只有到那里
+	//     才确定**（workspace_id 可从 project_id 继承，缺省还是 ws-server）；
+	//   - 服务端空间的一切文件系统校验在 execution_root.go，绝不在此重复。
 	ProjectDir string `json:"project_dir"`
 	// ProjectID 归属项目；非空且未显式传 access_mode 时，服务端按项目默认控制权限快照继承。
 	ProjectID string `json:"project_id"`

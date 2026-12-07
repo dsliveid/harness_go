@@ -623,6 +623,59 @@ func TestChatStreamSendsSessionHeaders(t *testing.T) {
 	}
 }
 
+// TestChatStreamRequestLevelSessionID 请求级会话 ID 优先于适配器实例级会话 ID。
+//
+// 为什么要这条：provider 按「厂商+模型」缓存复用，实例级 ID 会让同一厂商下
+// **所有会话共用一个路由键**，网关的会话缓存亲和完全失效。请求级 ID 才能让
+// 并发会话各自分桶（对齐桌面端 llm.rs：每次 Agent 请求都透传真实会话 ID）。
+func TestChatStreamRequestLevelSessionID(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	// 适配器实例级固定为 sess-instance，请求级给 sess-request：必须后者生效
+	p, err := NewOpenAICompat(OpenAICompatConfig{BaseURL: srv.URL, SessionID: "sess-instance"})
+	if err != nil {
+		t.Fatalf("构造适配器失败: %v", err)
+	}
+	stream, err := p.ChatStream(context.Background(), ChatRequest{
+		Model: "m", Stream: true, SessionID: "sess-request",
+	})
+	if err != nil {
+		t.Fatalf("ChatStream 失败: %v", err)
+	}
+	if _, err := stream.Recv(); err != nil && err != EOF {
+		t.Fatalf("Recv 失败: %v", err)
+	}
+	_ = stream.Close()
+
+	if got.Get("x-opencode-session") != "sess-request" {
+		t.Fatalf("请求级会话 ID 应优先，得到 %q", got.Get("x-opencode-session"))
+	}
+	if got.Get("x-session-id") != "sess-request" {
+		t.Fatalf("两个会话头必须一致，得到 %q", got.Get("x-session-id"))
+	}
+
+	// 请求级留空 → 回落实例级（老调用方行为不变）
+	stream2, err := p.ChatStream(context.Background(), ChatRequest{Model: "m", Stream: true})
+	if err != nil {
+		t.Fatalf("ChatStream 失败: %v", err)
+	}
+	if _, err := stream2.Recv(); err != nil && err != EOF {
+		t.Fatalf("Recv 失败: %v", err)
+	}
+	_ = stream2.Close()
+	if got.Get("x-opencode-session") != "sess-instance" {
+		t.Fatalf("请求级为空时应回落实例级，得到 %q", got.Get("x-opencode-session"))
+	}
+}
+
 // TestNewSessionID 会话 ID 生成规则：sess- 前缀 + 32 位十六进制，且全局唯一。
 func TestNewSessionID(t *testing.T) {
 	seen := make(map[string]struct{})

@@ -786,6 +786,8 @@ func run() error {
 	var deviceDispatcher *device.Dispatcher
 	// L1：客户端宿主目录列举 RPC（nil = 设备域未启用，device:<id> 会诚实报错）
 	var devicePathQuery *device.PathQuery
+	// 能力代理 RPC（nil = 设备域未启用 ⇒ 工具读写一律走服务端本地，行为与改造前一致）
+	var deviceWorkspaceProxy *device.WorkspaceProxy
 	// 设备状态广播总线（供 /api/v1/devices/events SSE 实时推送上下线）。
 	// 与 events.Bus 是**两套**总线：后者是 per-Run 序号流，设备状态是「当前态」。
 	deviceState := device.NewStateBus(device.StateBusOptions{})
@@ -877,20 +879,37 @@ func run() error {
 		})
 		// L1：客户端宿主目录列举 RPC（独立于任务派发链路，不落 tool_event）
 		devicePathQuery = device.NewPathQuery(deviceHub, logger)
+		// 能力代理（2026-12）：把 `.harness/` 的读写下沉到用户机器上的对应设备。
+		// 与 PathQuery 并列（同为非任务帧 RPC），但承载的是文件读写原语。
+		deviceWorkspaceProxy = device.NewWorkspaceProxy(deviceHub, logger)
 		deviceGateway = device.NewGateway(device.GatewayOptions{
-			Log:          logger,
-			Hub:          deviceHub,
-			Authenticate: deviceSvc.Authenticate,
-			Heartbeat:    deviceSvc.Heartbeat(),
-			OfflineAfter: deviceSvc.OfflineAfter(),
-			Handler:      deviceDispatcher.HandleFrame,
-			PathQuery:    devicePathQuery,
-			PendingCount: deviceDispatcher.PendingCount,
+			Log:            logger,
+			Hub:            deviceHub,
+			Authenticate:   deviceSvc.Authenticate,
+			Heartbeat:      deviceSvc.Heartbeat(),
+			OfflineAfter:   deviceSvc.OfflineAfter(),
+			Handler:        deviceDispatcher.HandleFrame,
+			PathQuery:      devicePathQuery,
+			WorkspaceProxy: deviceWorkspaceProxy,
+			PendingCount:   deviceDispatcher.PendingCount,
 		})
 		// C-5：执行面路由接线——device 优先，不可用则静默降级本地（不变量 5）。
 		// 仅在设备域启用时注入；未启用时 toolRunner 的 devices 为 nil，行为与 C 之前完全一致。
 		toolRunner.SetDeviceExecutor(newDeviceTaskExecutor(
 			deviceHub, deviceDispatcher, publishDeviceProgress(bus)))
+		// 能力代理接线：会话绑定设备时，工具内部的 Workspace 读写走端侧。
+		//
+		// 这是「起来 B 试点」的关键一跳（docs/工具执行面与跨端能力分层决策.md §6.5）：
+		// record_memory 的 Go 逻辑留在服务端（能更新检索索引），
+		// 但它写 `.harness/memory/*.md` 的那一步落到用户机器上。
+		//
+		// 未启用设备域时整段不执行 ⇒ toolRunner 的两个字段都是 nil ⇒ 代理关闭
+		// ⇒ 行为与改造前逐字一致。
+		toolRunner.WithCapabilityProxy(
+			service.NewSessionDeviceResolver(mainStore, logger),
+			device.NewProxyFactory(deviceWorkspaceProxy),
+		)
+		logger.Info("工作区能力代理已接线（会话绑定设备时 .harness 读写下沉到用户机器）")
 		logger.Info("执行面路由已接线（端侧优先，缺失静默降级）",
 			"ws_path", service.DeviceWSPath, "task_ttl_s", cfg.Devices.TaskTTLS)
 		logger.Info("设备长连接网关已就绪",
@@ -920,8 +939,13 @@ func run() error {
 
 	// 会话执行根：让「用户在目录选择器里选的 project_dir」真正成为工具沙箱基准。
 	// 未注入时工具一律回落进程根（= 改造前行为），故这里是纯增量。
-	toolRunner.WithExecutionRoots(service.NewExecutionRootResolver(
-		mainStore, fsRoots, cfg.Workspace.EnforceFSRoots, logger))
+	execRootResolver := service.NewExecutionRootResolver(
+		mainStore, fsRoots, cfg.Workspace.EnforceFSRoots, logger)
+	toolRunner.WithExecutionRoots(execRootResolver)
+	// 会话工作区根（端侧默认扫描基准）：同一个解析器实例即可——两个方法都在它上面。
+	// 🚨 与上面那行语义相反、不可合并：执行根在设备空间为空，工作区根恰恰才有值。
+	// 未注入时不下发 workspace_root，端侧行为与改造前完全一致（纯增量）。
+	toolRunner.WithWorkspaceRoots(execRootResolver)
 	if !cfg.Workspace.EnforceFSRoots {
 		// 显式降级必须高亮：这意味着任何登录用户都能把项目目录指向主机任意位置。
 		logger.Warn("已关闭目录白名单强制（workspace.enforce_fs_roots=false）：" +
@@ -1015,6 +1039,15 @@ func run() error {
 		Handler:           httpHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		// WriteTimeout 保持 0：SSE 长连接需要
+		//
+		// 🚨 ErrorLog 必须显式接入 slog（2026-12 补强，勿删）：
+		// 标准库 http.Server 默认把 accept 失败、读超时、TLS 握手错误等**底层网络错误**
+		// 写到 stderr 的 log.Logger，而本项目日志走 slog（写文件 + stdout）。
+		// 不接线时这些错误**完全丢失**：2026-12 排查「端侧报连不上 127.0.0.1:5611，
+		// 但同一时刻服务端仍能接受 WS 连接」这一矛盾时，无法判断服务端是否曾短暂
+		// 无法 accept（backlog 拥塞 / 长时间 GC / 单核占满）—— 因为一条证据都没有。
+		// 接线后 app.log 里会出现以 `http: ` 开头的记录，可直接 grep 定位。
+		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
 	// 制品目录启动自动登记（B2）：异步执行，不阻塞 HTTP 启动。
@@ -1059,6 +1092,15 @@ func run() error {
 		logger.Info("当前仅本机可访问（监听回环地址）；局域网/其它设备访问请用 -addr 0.0.0.0:5611 启动（或设置 HARNESS_SERVER_ADDR）",
 			"addr", cfg.Server.Addr)
 	}
+	// 🚨 先显式 Listen 再打「已启动」（2026-12 修正，勿回退）：
+	// 原实现把「已启动」打在 ListenAndServe 之前，端口若被占用（或绑定失败），
+	// 日志照样报「已启动」而实际根本不可连 —— 方向正好相反，排障时会被彻底误导。
+	// 显式 Listen 成功后，日志里的「已启动」才等价于「端口确实可连」。
+	ln, lnErr := net.Listen("tcp", cfg.Server.Addr)
+	if lnErr != nil {
+		return fmt.Errorf("HTTP 监听失败（%s）: %w", cfg.Server.Addr, lnErr)
+	}
+	startedAt := time.Now()
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("harness-go 已启动",
@@ -1067,14 +1109,19 @@ func run() error {
 			"built", buildTime,
 			"go", runtime.Version(),
 			"addr", cfg.Server.Addr,
+			// 实际监听地址（端口写 0 时可看出内核分配的端口，与 cfg 值可能不同）。
+			"listen_addr", ln.Addr().String(),
+			// pid 用于与服务端进程列表对账：日志里出现两条不同 pid 的「已启动」
+			// 就证明进程重启过，不必再靠推测。
+			"pid", os.Getpid(),
 			"mode", string(cfg.Deployment.Mode),
 			"data_dir", dataDir,
 			"provider", providerDesc,
 			"protocol_version", observ.ProtocolVersion,
 			"max_open_sessions", cfg.Storage.MaxOpenSessions,
 		)
-		if lErr := server.ListenAndServe(); lErr != nil && !errors.Is(lErr, http.ErrServerClosed) {
-			errCh <- lErr
+		if sErr := server.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+			errCh <- sErr
 		}
 	}()
 
@@ -1082,7 +1129,9 @@ func run() error {
 	case lErr := <-errCh:
 		return fmt.Errorf("HTTP 服务启动失败: %w", lErr)
 	case <-ctx.Done():
-		logger.Info("收到退出信号，开始优雅关闭（最长 30s）")
+		logger.Info("收到退出信号，开始优雅关闭（最长 30s）",
+			"pid", os.Getpid(),
+			"uptime", time.Since(startedAt).Round(time.Second).String())
 	}
 
 	// ⑬ 优雅关闭：停止接收 → 等待在途请求 → 断开设备长连接 → 停止插件 → 关闭存储

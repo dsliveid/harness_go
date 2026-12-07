@@ -283,6 +283,18 @@ export interface Message {
   reasoning?: string;
   tool_calls?: Array<Record<string, unknown>>;
   tool_call_id?: string;
+  /**
+   * 工具事件终态（不落消息表，由服务端从 tool_events.status 关联填充）。
+   *
+   * 为什么需要它：历史回放此前只能靠 tool 消息正文猜成败（判中文前缀），
+   * 而端侧失败回灌的是裸错误码（`timeout: 执行超时`），前缀不命中 → 失败被渲染成
+   * 绿色「成功」（2026-12 实测：一次会话 5 次失败刷新后全部显示成功）。
+   * 本字段是**唯一可信的状态源**，前端不得再用文案推断。
+   *
+   * 取值 ok | error | timeout | denied | pending…；缺失表示查不到对应事件
+   * （如 message_id 关联落地前的历史会话），此时前端应保持 pending，绝不假装成功。
+   */
+  tool_status?: string;
   attachments?: Array<Record<string, unknown>>;
   token_count: number;
   usage?: Record<string, unknown>;
@@ -1090,6 +1102,33 @@ export interface PairCodeDTO {
   ttl_s: number;
   device_name?: string;
   device_kind?: DeviceKind;
+  /**
+   * 本码兑换后要绑定的工作空间（缺省 = 不指定，配对后自动新建）。
+   *
+   * 为什么要随码下发：配对由端侧发起、手里只有 6 位码，没有空间列表；
+   * 「选哪个空间」必须提前到签发码时（此时有登录态），否则重配对的设备
+   * 只能拿到一个空的 ws-<新deviceID>，原空间的会话/项目全部失联。
+   */
+  workspace_id?: string;
+}
+
+/**
+ * 配对码状态（服务端唯一真源，前端不做启发式推断）。
+ * - pending：未兑换且未过期
+ * - consumed：已被端侧兑换（码立即作废，终端已接入）
+ * - expired：未兑换但已过 TTL
+ */
+export type PairCodeStatusValue = 'pending' | 'consumed' | 'expired'
+
+/** 配对码状态查询响应（`GET /devices/pair-codes/{code}`）。 */
+export interface PairCodeStatusDTO {
+  code: string;
+  status: PairCodeStatusValue;
+  ttl_s: number;
+  /** Unix 毫秒 */
+  expires_at: number;
+  /** 兑换时刻（Unix 毫秒），仅 status='consumed' 时出现 */
+  consumed_at?: number;
 }
 
 /** 配对成功结果：device_token 明文仅此一次返回（服务端只存 sha256）。 */
@@ -1127,6 +1166,13 @@ export interface DeviceListResponse {
 export interface CreateDevicePairCodeRequest {
   name?: string;
   kind?: DeviceKind;
+  /**
+   * 可选：配对成功后把该工作空间绑定给新设备（必须是「未绑定 + 形态匹配」的空间）。
+   *
+   * 服务端在签发时校验（存在/未绑定/kind 匹配），在兑换时再原子认领一次；
+   * 认领失败（被抢占/被删）会降级为自动新建空间，不阻断配对。
+   */
+  workspace_id?: string;
 }
 
 /** C-2：端侧凭码配对请求（`code` 必填；其余为设备自述信息）。 */

@@ -219,6 +219,13 @@ func NewRouter(d Deps) http.Handler {
 
 	// 设备（阶段 C：多端协同 HALO M5）——配对 / 列表 / 吊销 / 长连接
 	mux.HandleFunc("POST /api/v1/devices/pair-codes", h.createPairCode)
+	// 配对码状态查询（管理端轮询）：码被兑换后即时反映「已被使用」，
+	// 避免控制台只靠本地倒计时、端侧已配对却仍显示可用。
+	//
+	// 用 `?code=` 而不是 `/pair-codes/{code}`：后者与既有的
+	// `GET /devices/{did}/plugins` 形成交叉重叠（第三段 通配 vs 字面量），
+	// ServeMux 判定为冲突模式并 panic（实测）。同路径不同方法最无歧义。
+	mux.HandleFunc("GET /api/v1/devices/pair-codes", h.pairCodeStatus)
 	mux.HandleFunc("POST /api/v1/devices/pair", h.pairDevice)
 	mux.HandleFunc("GET /api/v1/devices", h.listDevices)
 	mux.HandleFunc("DELETE /api/v1/devices/{did}", h.revokeDevice)

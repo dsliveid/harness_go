@@ -51,6 +51,15 @@ const pathQueryTimeout = 3 * time.Second
 // pathQueryMaxPending 同时在途的列举请求上限（防御性上限，避免端侧失联时堆积）。
 const pathQueryMaxPending = 64
 
+// pathQueryCodeHostUnsupported 端侧「不具备该能力」的结果码（对外唯一出口）。
+//
+// 为什么单独定义常量：这个码同时被两条路径写入 ——
+//  1. 端侧业务应答直接带 Code=unsupported（新端侧）；
+//  2. 端侧回 Error 帧时由 DeliverError 归一写入（老端侧 / 帧不合法）。
+//
+// 若两处各写一次字面量，一旦改动就会漂移，且 translate 里需要同时匹配两个值。
+const pathQueryCodeHostUnsupported = "unsupported"
+
 // pathQuerySeq 请求 ID 的进程级递增值（消除同纳秒碰撞）。
 var pathQuerySeq atomic.Uint64
 
@@ -295,6 +304,61 @@ func (q *PathQuery) Deliver(reqID string, payload FsListResultPayload) bool {
 	}
 }
 
+// DeliverError 把端侧回报的 Error 帧翻译为等待者结果并唤醒它。
+//
+// 存在理由：端侧无法产出业务应答时回 MsgError，若不据此唤醒，List 只能吃满
+// pathQueryTimeout（3 秒）并被归类为「超时」——
+// 而端侧其实毫秒级就给出了明确原因（帧不合法/未实现该能力）。
+// 「端侧当场拒绝」与「端侧慢/挂死」是两种本质不同、处置相反的故障：
+// 前者应提示用户升级端侧或修正参数（不可重试），后者应提示稍后重试。
+// 压成同一句「超时」会让用户在白屏前反复重试同一个必然失败的请求。
+//
+// 返回 false = 无等待者（请求已超时被清理，或迟到帧）—— 静默丢弃，不刷日志。
+//
+// ⚠️ 不在此处调用 noteLateReply：能走到这里就说明等待者还在（未超时），
+// 该 reqID 根本没被登记进 lateReqs，反查只会是无意义的一次查表。
+func (q *PathQuery) DeliverError(reqID, code, message string) bool {
+	if q == nil || reqID == "" {
+		return false
+	}
+	q.mu.Lock()
+	w, ok := q.waiters[reqID]
+	q.mu.Unlock()
+	if !ok {
+		return false
+	}
+	payload := FsListResultPayload{
+		Code:  pathQueryCodeHostUnsupported,
+		Error: pathQueryErrorMessage(code, message),
+	}
+	// 非阻塞投递：与 Deliver 完全同构（容量 1，重复应答丢弃后者）。
+	select {
+	case w.ch <- payload:
+		return true
+	default:
+		return false
+	}
+}
+
+// pathQueryErrorMessage 拼接端侧原始 code 与 message，供 translate 逐字透出。
+//
+// 结果码被归一成 unsupported 后就丢失了端侧原文，因此这里必须把原始 code
+// 嵌进文案：排障时「端侧错误码：device.bad_frame」能立刻区分「老端侧不认帧」
+// 与「端侧确实没装 fs.list 能力」，这是两条不同的修复动作。
+func pathQueryErrorMessage(code, message string) string {
+	message = trimSpace(message)
+	switch {
+	case code == "" && message == "":
+		return "该客户端无法处理目录列举请求（端侧返回 Error 帧，未给出原因）"
+	case message == "":
+		return "该客户端无法处理目录列举请求（端侧错误码：" + code + "）"
+	case code == "":
+		return message
+	default:
+		return message + "（端侧错误码：" + code + "）"
+	}
+}
+
 // Pending 当前在途请求数（测试与运维观测用）。
 func (q *PathQuery) Pending() int {
 	if q == nil {
@@ -497,6 +561,14 @@ func (q *PathQuery) translate(res FsListResultPayload, deviceID string) (*FsList
 		case "path_not_found":
 			return nil, apperr.New(apperr.CodeFSPathNotFound, "%s", msg).WithDetails(map[string]any{
 				"device_id": deviceID,
+			})
+		case pathQueryCodeHostUnsupported:
+			// 端侧明确回报「不具备该能力」（含 Error 帧由 DeliverError 归一的情形）。
+			// 必须与「拒绝」区分开：host_unsupported 对外表达「不可重试、请升级端侧」，
+			// 而 path_denied 会被前端引导去换目录 —— 方向完全相反。
+			return nil, apperr.New(apperr.CodeFSHostUnsupported, "%s", msg).WithDetails(map[string]any{
+				"device_id":  deviceID,
+				"error_kind": res.Code,
 			})
 		case "path_denied", "":
 			return nil, apperr.New(apperr.CodeFSPathDenied, "%s", msg).WithDetails(map[string]any{

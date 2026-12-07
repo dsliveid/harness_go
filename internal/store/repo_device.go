@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"harness-go/internal/model"
 )
@@ -220,6 +221,19 @@ func (r *DeviceRepo) RevokeByTokenHash(ctx context.Context, tokenHash string, at
 }
 
 // Delete 物理删除设备（连带删除其能力项，同库事务）。
+//
+// 🚨 顺带释放工作空间归属（与 Revoke / RevokeSelf 的「解绑即释放」口径一致）：
+// 设备记录一旦物理消失，任何仍把 device_id 指向它的空间就永久变成
+// DeviceMissing —— 既删不掉（仍视为已绑定）、又绑不回任何设备，
+// 只能靠在管理端手工点一次「解绑归属」逃生。
+//
+// 为什么放在**本方法的事务内**而不是要求调用方记得调用 ReleaseByDeviceID：
+//   - 物理删除目前没有对外端点（只用于配对失败的能力补偿与测试），
+//     调用点随时可能新增；把不变量钉死在仓储层，新调用方天然安全；
+//   - 同一主库可直接同事务原子完成，不会出现「设备删了但空间还指着它」的中间态。
+//
+// 顺序：先删设备行并确认命中，再释放空间。反过来的话，删一个不存在的设备
+// （ensureAffected 报错回滚）也会白跑一次空间更新，语义上说不通。
 func (r *DeviceRepo) Delete(ctx context.Context, id string) error {
 	return r.s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM capabilities WHERE device_id=?`, id); err != nil {
@@ -229,7 +243,15 @@ func (r *DeviceRepo) Delete(ctx context.Context, id string) error {
 		if err != nil {
 			return fmt.Errorf("store: 删除设备失败: %w", err)
 		}
-		return ensureAffected(res, "设备 "+id)
+		if err := ensureAffected(res, "设备 "+id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE workspaces SET device_id='', updated_at=? WHERE device_id=?`,
+			NowMillis(), id); err != nil {
+			return fmt.Errorf("store: 删除设备后释放工作空间归属失败: %w", err)
+		}
+		return nil
 	})
 }
 
@@ -303,9 +325,9 @@ func (r *PairCodeRepo) Create(ctx context.Context, pc *model.DevicePairCode) err
 		pc.CreatedAt = now
 	}
 	_, err := r.s.conn().ExecContext(ctx,
-		`INSERT INTO device_pair_codes(code, device_name, device_kind, expires_at, consumed_at, created_at, user_id)
-		 VALUES(?,?,?,?,?,?,?)`,
-		pc.Code, pc.DeviceName, string(pc.DeviceKind), pc.ExpiresAt, pc.ConsumedAt, pc.CreatedAt, pc.UserID)
+		`INSERT INTO device_pair_codes(code, device_name, device_kind, expires_at, consumed_at, created_at, user_id, workspace_id)
+		 VALUES(?,?,?,?,?,?,?,?)`,
+		pc.Code, pc.DeviceName, string(pc.DeviceKind), pc.ExpiresAt, pc.ConsumedAt, pc.CreatedAt, pc.UserID, pc.WorkspaceID)
 	if err != nil {
 		return fmt.Errorf("store: 生成配对码失败: %w", err)
 	}
@@ -319,9 +341,9 @@ func (r *PairCodeRepo) Get(ctx context.Context, code string) (*model.DevicePairC
 		kind string
 	)
 	err := r.s.conn().QueryRowContext(ctx,
-		`SELECT code, device_name, device_kind, expires_at, consumed_at, created_at, user_id
+		`SELECT code, device_name, device_kind, expires_at, consumed_at, created_at, user_id, workspace_id
 		   FROM device_pair_codes WHERE code=?`, code).
-		Scan(&pc.Code, &pc.DeviceName, &kind, &pc.ExpiresAt, &pc.ConsumedAt, &pc.CreatedAt, &pc.UserID)
+		Scan(&pc.Code, &pc.DeviceName, &kind, &pc.ExpiresAt, &pc.ConsumedAt, &pc.CreatedAt, &pc.UserID, &pc.WorkspaceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -350,6 +372,23 @@ func (r *PairCodeRepo) Consume(ctx context.Context, code string, now int64) (boo
 		return false, fmt.Errorf("store: 读取影响行数失败: %w", err)
 	}
 	return n == 1, nil
+}
+
+// SetWorkspace 补写配对码的目标工作空间（签发时选定后调用一次）。
+//
+// 之所以独立成方法而不是给 Issue 加参数：空间的**合法性判定**（存在/未绑定/形态匹配）
+// 属于 service 层职责，仓储只负责把已裁决的结果落库，避免 store 反向依赖业务规则。
+//
+// 只允许在码未被消费时写：已兑换的码再改目标空间毫无意义，且会让审计链出现
+// 「码的最终归属与兑换时的行为不一致」的错觉。
+func (r *PairCodeRepo) SetWorkspace(ctx context.Context, code, workspaceID string) error {
+	_, err := r.s.conn().ExecContext(ctx,
+		`UPDATE device_pair_codes SET workspace_id=? WHERE code=? AND consumed_at IS NULL`,
+		strings.TrimSpace(workspaceID), code)
+	if err != nil {
+		return fmt.Errorf("store: 设置配对码目标工作空间失败: %w", err)
+	}
+	return nil
 }
 
 // PurgeExpired 清理已过期配对码，返回删除行数（可由维护任务周期调用）。

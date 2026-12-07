@@ -108,6 +108,17 @@ type DevicePairCode struct {
 	// 它只用于「配对成功后顺带签发谁的会话」，真正的授权强度仍由配对码本身的
 	// 一次性 + TTL 120s + 失败限流保证。
 	UserID string `json:"user_id,omitempty"`
+
+	// WorkspaceID 本码绑定的目标工作空间（空串 = 不指定，配对后自动新建）。
+	//
+	// 存在的理由：配对必然生成新 device_id，而旧设备被吊销后其空间的 device_id 永远
+	// 指不回新设备 —— 于是「设备解绑后重新配对」会凭空丢掉原空间的会话/项目归属。
+	// 解法是把「选哪个空间」提前到签发配对码时（此时有登录态、有空间列表），
+	// 随码下发，Pair 成功后改绑而非新建。
+	//
+	// 校验不在仓储层：空间是否存在 / 是否仍未绑定 / kind 是否匹配，全部由
+	// DeviceService.IssuePairCode 与 Pair 两处共同把关（checkKindMatchesDevice 是提权防线）。
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 // Usable 在 now 时刻是否仍可用于配对。

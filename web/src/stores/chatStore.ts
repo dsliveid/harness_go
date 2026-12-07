@@ -624,8 +624,9 @@ export const useChat = create<ChatState>((set, get) => {
             syncWorkspaceFromMessages()
             break
           case 'tool_result': {
-            // 终态 status 以事件为准：denied 走「已拒绝」样式，error/timeout 走错误态
-            const status: ToolCall['status'] = e.skipped ? 'denied' : e.failed ? 'error' : 'ok'
+            // 终态 status：优先用服务端下发的枚举（toolStatus，源自 tool_events.status），
+            // 缺失时才退回 skipped/failed 布尔推断 —— 枚举是唯一事实源，布尔只是兼容路径。
+            const status: ToolCall['status'] = e.toolStatus ?? (e.skipped ? 'denied' : e.failed ? 'error' : 'ok')
             if (e.durationMs === 0) {
               // real 模式 tool.result 不带耗时（服务端未下发），不能因此丢弃 result / diff
               patchTool(e.callId, { status, ...(e.diff ? { diff: e.diff } : {}) }, e.result)

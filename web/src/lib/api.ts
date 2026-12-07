@@ -49,6 +49,7 @@ import {
   type PackageListResponseDTO,
   type PackageViewDTO,
   type PairCodeDTO,
+  type PairCodeStatusDTO,
   type MarketInstallRequestDTO,
   type MarketItemDTO,
   type MarketRegistryDTO,
@@ -134,7 +135,7 @@ export type StreamEvent =
   | { type: 'delta'; text: string }
   | { type: 'reasoning'; text: string }
   | { type: 'tool_start'; call: ToolCall }
-  | { type: 'tool_result'; callId: string; result: string; durationMs: number; diff?: FileDiff; skipped?: boolean; failed?: boolean }
+  | { type: 'tool_result'; callId: string; result: string; durationMs: number; diff?: FileDiff; skipped?: boolean; failed?: boolean; toolStatus?: ToolStatus }
   | { type: 'tool_progress'; callId: string; chunk: string }
   | { type: 'step'; tokens?: number; promptTokens?: number; cachedTokens?: number; durationMs?: number; reasoning?: string }
   | { type: 'approval'; approval: Approval }
@@ -534,6 +535,14 @@ export interface ApiClient {
   // 设备与多端协同（阶段 C）
   /** 生成 6 位一次性配对码（TTL 由 devices.pair_ttl_s 决定，默认 120s） */
   createDevicePairCode(req?: CreateDevicePairCodeRequest): Promise<PairCodeDTO>
+  /**
+   * 配对码当前状态（服务端唯一真源：pending / consumed / expired）。
+   *
+   * 具备一次性语义的码在端侧兑换成功的**瞬间**即作废，签发响应无法预知这一点。
+   * 控制台凭本接口轮询即可即时切到「已被使用」，无需自行猜测或依赖本地倒计时。
+   * 码不存在 / 不属于当前登录者 → `device.pair_code_invalid`（与兑换端点同码）。
+   */
+  getDevicePairCodeStatus(code: string): Promise<PairCodeStatusDTO>
   /** 设备列表（含离线/已吊销与能力项；不回传令牌摘要） */
   listDevices(): Promise<DeviceListResponse>
   /** 吊销设备（令牌立即失效并断开长连接） */
@@ -892,10 +901,17 @@ let turnCounter = 0
  * `tool_call_id` + `content=ResultJSON`）是分离的两条记录，必须归并后工具卡片才有
  * 结果与逐行 diff，否则刷新页面后 diff 全部丢失。
  *
- * 提取复用 lib/toolDiff.ts 的 extractFileDiff（与 SSE 实时路径同一个函数）。
+ * 状态判定（2026-12 根治「失败显示成成功」）：
+ * **以服务端下发的 `tool_status`（源自 tool_events.status）为唯一事实源**。
+ * 旧实现判 `shown.startsWith('工具执行失败')`，而端侧失败回灌的是裸错误码
+ * （`timeout: 执行超时`、`fs.path_denied: ...`），前缀恒不命中 → 5 次失败全部渲染成
+ * 绿色「成功」。中文文案是随时会改的展示层内容，绝不能作为状态判据。
+ *
+ * 仅在 `tool_status` 缺失时（message_id 关联落地前的历史会话）才回落到文案前缀，
+ * 且该兜底明确标注为「兼容旧数据」，不得承担主判据职责。
  */
 function collectToolResults(list: ApiMessage[]) {
-  const map = new Map<string, { content: string; diff?: ReturnType<typeof extractFileDiff>; failed: boolean }>()
+  const map = new Map<string, { content: string; diff?: ReturnType<typeof extractFileDiff>; status?: ToolStatus }>()
   for (const m of list) {
     if (m.role !== 'tool' || !m.tool_call_id) continue
     // content 同样是 ResultJSON 整包：展示文本取 content 字段，diff 取 meta.data.diff
@@ -903,10 +919,46 @@ function collectToolResults(list: ApiMessage[]) {
     map.set(m.tool_call_id, {
       content: shown,
       diff: extractFileDiff(m.content),
-      failed: shown.startsWith('工具执行失败'),
+      status: toToolStatus(m.tool_status, shown),
     })
   }
   return map
+}
+
+/**
+ * 服务端 tool_events.status → 前端 ToolStatus。
+ *
+ * 只做**枚举映射**，不做任何猜测：
+ *   - 已知终态原样透传（timeout 独立于 error —— 二者处理动作不同，
+ *     超时该「重试/换更小范围」，报错该「读错误流改参数」）；
+ *   - 未知/缺失值返回 undefined，由调用点决定（对历史数据回落到文案兜底，
+ *     且**绝不默认成 'ok'** —— 那正是本缺陷的成因）。
+ */
+function toToolStatus(raw: string | undefined, shown: string): ToolStatus | undefined {
+  switch (raw) {
+    case 'ok':
+    case 'error':
+    case 'timeout':
+    case 'denied':
+    case 'cancelled':
+      return raw
+    case 'pending':
+    case 'approved':
+    case 'running':
+      // 事件未终态：保持进行中语义，绝不提前判定成败
+      return 'pending'
+    default:
+      // 无 tool_status（tool_events.message_id 关联落地前的历史会话）：
+      // 兼容旧数据的文案兜底。新数据永远走上面的枚举分支。
+      if (shown.startsWith('工具执行失败')) return 'error'
+      if (shown.startsWith('denied:')) return 'denied'
+      return undefined
+  }
+}
+
+/** 是否为已知工具终态枚举（SSE 实时路径用，避免把服务端未知值当枚举强转）。 */
+function isToolStatus(raw: string): raw is ToolStatus {
+  return raw === 'ok' || raw === 'error' || raw === 'timeout' || raw === 'denied' || raw === 'cancelled' || raw === 'pending' || raw === 'running'
 }
 
 /**
@@ -967,8 +1019,10 @@ export function toUiMessages(list: ApiMessage[], sessionId: string): Message[] {
               id,
               name,
               args,
-              // 有对应 tool 消息即已终态；无则保持 pending（不假装成功）
-              status: (done ? (done.failed ? 'error' : 'ok') : 'pending') as ToolStatus,
+              // 状态以服务端 tool_events.status 为唯一事实源（见 toToolStatus）。
+              // 有对应 tool 消息但拿不到 status（老数据）时保持 pending ——
+              // **绝不假装成功**，这正是「失败显示成成功」缺陷的反面教材。
+              status: (done ? (done.status ?? 'pending') : 'pending') as ToolStatus,
               risk: 'write' as Risk,
               ...(done ? { result: done.content } : {}),
               // 只认 meta.data.diff；无该字段（端侧执行 / 只读工具）保持 undefined
@@ -1188,6 +1242,9 @@ function mapSseToStreamEvent(type: string, data: string): StreamEvent | null {
         durationMs: optionalNumber(payload.duration_ms) ?? 0,
         skipped: status === 'denied' ? true : undefined,
         failed: status === 'error' || status === 'timeout' ? true : undefined,
+        // 终态枚举原样透传（与历史回放的 tool_status 同源同值）：
+        // 让「超时」与「报错」在实时流里也能被区分开，与刷新后看到的一致。
+        toolStatus: isToolStatus(status) ? status : undefined,
       }
     }
     case 'approval.request':
@@ -1922,6 +1979,13 @@ export const realApi: ApiClient = {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify(req ?? {}),
+    })
+  },
+  async getDevicePairCodeStatus(code) {
+    // 码走 query：`/devices/pair-codes/{code}` 会与 `GET /devices/{did}/plugins`
+    // 交叉重叠触发 ServeMux 冲突 panic，故与 POST 复用同一路径、靠方法区分。
+    return request<PairCodeStatusDTO>(`${API_PATHS.devicePairCodes}?code=${encodeURIComponent(code)}`, {
+      headers: authHeaders(),
     })
   },
   async listDevices() {

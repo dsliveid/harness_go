@@ -44,7 +44,10 @@ type ToolRef struct {
 
 // Input 一次上下文组装的输入。
 type Input struct {
-	Model          string
+	Model string
+	// SessionID 服务会话 ID（会话路由 ID）：随本次请求发往上游，
+	// 供网关做缓存亲和/路由分桶（与桌面端 llm.rs 一致）。
+	SessionID      string
 	SystemBase     string        // 基础系统提示（角色、规则）
 	SOP            []string      // SOP 全量注入（建议 ≤6 条，超限由上层拒绝写入）
 	ProjectSummary string        // 项目约束摘要（3 行内）
@@ -242,11 +245,12 @@ func (b *Builder) Build(in Input) BuildResult {
 
 	return BuildResult{
 		Request: llm.ChatRequest{
-			Model:    in.Model,
-			System:   system,
-			Messages: msgs,
-			Tools:    toolSpecs,
-			Stream:   true,
+			Model:     in.Model,
+			SessionID: in.SessionID,
+			System:    system,
+			Messages:  msgs,
+			Tools:     toolSpecs,
+			Stream:    true,
 		},
 		Breakdown:        bd,
 		InjectedCore:     coreNames,

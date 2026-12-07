@@ -112,14 +112,35 @@ func (s *SessionService) Create(ctx context.Context, in CreateSessionInput) (*mo
 		wsID = store.BuiltinWorkspaceServerID
 	}
 
+	// 设备空间的 project_dir 只做**形态校验**（D3-C / F3.2，2026-12）。
+	//
+	// 为什么放在这一层而不是 api/handler.go：handler 拿不到最终归属 ——
+	// workspace_id 可以从 project_id 继承（见上），也可能缺省成 ws-server。
+	// 只有在这里 wsID 才是最终值，判定才不会与 execution_root.go 的口径漂移。
+	//
+	// 🚨 判据必须与 internal/service/execution_root.go::ResolveExecutionRoot 的
+	// 设备空间判定**逐字一致**（wsID != "" && wsID != ws-server）。两处若各写一套，
+	// 就会出现「这里按服务端校验、那里按设备空间跳过」的错位：服务端去 stat 一个
+	// 设备磁盘路径 → 误拒；或相反方向 → 畸形值原样落库。
+	//
+	// 🚨 服务端空间（ws-server）与未绑定归属：**一行都不改**。
+	// 它们的 project_dir 参与服务端执行根解析，校验全部在 execution_root.go
+	// （绝对路径 / 存在性 / 白名单 / 软链逃逸），接口层与用例层绝不重复做，
+	// 否则会把「白名单未开放 → 静默回落」这类既定语义变成建会话失败。
+	if wsID != "" && wsID != store.BuiltinWorkspaceServerID {
+		if err := validateDeviceProjectDirShape(in.ProjectDir); err != nil {
+			return nil, err
+		}
+	}
+
 	sess := &model.Session{
-		ID:            newID(),
-		Title:         in.Title,
-		ModelRef:      in.ModelRef,
-		ProjectDir:    in.ProjectDir,
-		ProjectID:     strings.TrimSpace(in.ProjectID),
-		WorkspaceID:   wsID,
-		AccessMode:    mode,
+		ID:          newID(),
+		Title:       in.Title,
+		ModelRef:    in.ModelRef,
+		ProjectDir:  in.ProjectDir,
+		ProjectID:   strings.TrimSpace(in.ProjectID),
+		WorkspaceID: wsID,
+		AccessMode:  mode,
 	}
 	if sess.Title == "" {
 		sess.Title = "新对话"
@@ -248,7 +269,72 @@ func (s *SessionService) Messages(ctx context.Context, id string, afterSeq int64
 	if err != nil {
 		return nil, err
 	}
-	return sdb.Messages().List(ctx, afterSeq, limit)
+	msgs, err := sdb.Messages().List(ctx, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	s.attachToolStatus(ctx, sdb, msgs)
+	return msgs, nil
+}
+
+// attachToolStatus 把 tool_events.status 关联到对应的 tool 消息上（就地修改）。
+//
+// 为什么必须在读取路径补这个字段（2026-12 缺陷根治）：
+// 前端历史回放要做工具卡片的成败渲染，而事实源 tool_events.status 一直没被下发，
+// 只能靠 tool 消息正文猜（`startsWith('工具执行失败')`）——端侧失败回灌的是裸错误码
+// （`timeout: 执行超时`），前缀恒不命中，于是 5 次失败在刷新后全部显示成绿色「成功」。
+//
+// 关联键：tool_events.message_id（execTool 已预分配消息 ID 并直接落库，精确一对一）。
+//
+// 为什么不做「按 tool_name + 顺序」的兜底猜测：tool 消息本身**不携带工具名**
+// （只有 tool_call_id 指向 assistant 的 tool_calls），无法在消息侧安全配对；
+// 猜错的代价是把 A 工具的失败挂到 B 工具上，比不填更坏。
+// message_id 落地前的历史会话因此仍然拿不到 tool_status —— 前端此时回落到
+// 「正文前缀」判定（见 web/src/lib/api.ts collectToolResults），行为不劣化。
+//
+// 失败语义：查询出错只记日志并放弃填充，绝不因此让整个消息接口失败——
+// 拿不到状态时前端会保持 pending（不假装成功），比让对话加载不出来好得多。
+func (s *SessionService) attachToolStatus(ctx context.Context, sdb *store.SessionDB, msgs []model.Message) {
+	// 只处理 tool 消息；没有 tool 消息就完全不用查库（绝大多数分页是纯对话）。
+	need := make(map[string]bool, len(msgs))
+	for _, m := range msgs {
+		if m.Role == model.RoleTool && m.RunID != "" && m.ID != "" {
+			need[m.RunID] = true
+		}
+	}
+	if len(need) == 0 {
+		return
+	}
+	// run_id -> message_id -> status
+	byMsg := make(map[string]map[string]model.ToolEventStatus, len(need))
+	for runID := range need {
+		evs, err := sdb.ToolEvents().ListByRun(ctx, runID)
+		if err != nil {
+			// 静默放弃：本方法纯属「锦上添花」的展示字段填充，绝不能因它让消息读取失败。
+			// 拿不到状态时该消息无 tool_status，前端保持 pending（不假装成功）。
+			continue
+		}
+		bucket := make(map[string]model.ToolEventStatus, len(evs))
+		for _, ev := range evs {
+			if ev.MessageID != "" {
+				bucket[ev.MessageID] = ev.Status
+			}
+		}
+		if len(bucket) > 0 {
+			byMsg[runID] = bucket
+		}
+	}
+	for i := range msgs {
+		m := &msgs[i]
+		if m.Role != model.RoleTool {
+			continue
+		}
+		if bucket := byMsg[m.RunID]; bucket != nil {
+			if st, hit := bucket[m.ID]; hit {
+				m.ToolStatus = st
+			}
+		}
+	}
 }
 
 // newID 生成 16 字节随机 ID。

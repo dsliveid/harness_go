@@ -330,7 +330,20 @@ func (s installedSet) hasTool(name string) bool {
 const pluginToolKeyPrefix = "tool:"
 
 // serverOnlyNote 服务端专属工具在客户端空间的描述标注。
-const serverOnlyNote = "（仅服务端执行）"
+//
+// 🚨 D1 决策（2026-12）调整了措辞，原因如下：
+//
+// 旧文案「（仅服务端执行）」在**新行为**下容易误导模型：D1 之后，这类工具
+// 在设备空间里是**可以正常调用的**（回落服务端本地执行），但旧文案读起来像
+// 「端侧不可用 / 调了会失败」，模型可能因此不敢调用，白白浪费一个可用能力。
+//
+// 新文案同时表达两件事：
+//  1. 执行位置在服务端（用户不该以为跑在自己机器上）；
+//  2. **无需在本机安装**（明确告诉模型：可以直接调用，不存在「未安装」问题）。
+//
+// ⚠️ 本标注只加在客户端空间的**视图副本**上，绝不改全局 registry 的 Spec
+// （否则服务端空间也会多出这行字）。
+const serverOnlyNote = "（在服务端执行，无需在本机安装）"
 
 // appendServerOnlyNote 追加标注（幂等：已标注则不重复追加）。
 func appendServerOnlyNote(desc string) string {

@@ -64,6 +64,12 @@ type GatewayOptions struct {
 	// 之所以走独立字段而不并入 Handler：目录列举刻意**不**复用任务族链路
 	// （不落 tool_event、不参与 dispatcher 幂等缓存），见 pathquery.go 头注释。
 	PathQuery *PathQuery
+	// WorkspaceProxy 工作区能力原语代理 RPC（能力和代理；nil 时
+	// workspace.invoke.result 帧按「无等待者」静默丢弃）。
+	//
+	// 与 PathQuery 并列而非合并：两者是不同的能力域（目录浏览 vs 文件读写），
+	// 共用同一套「非任务帧请求-应答」机制，但各自的超时/上限/错误语义不同。
+	WorkspaceProxy *WorkspaceProxy
 	// PendingCount 待派发任务数（填充 pong.pending；nil 恒 0）。
 	PendingCount func(deviceID string) int
 	// AcceptOptions 覆盖 WS 升级参数（测试用）。
@@ -72,15 +78,16 @@ type GatewayOptions struct {
 
 // Gateway WS 网关（HTTP 升级入口 + 连接生命周期）。
 type Gateway struct {
-	log          *slog.Logger
-	hub          *Hub
-	authenticate func(ctx context.Context, token string) (*model.Device, error)
-	heartbeat    time.Duration
-	offlineAfter time.Duration
-	handler      FrameHandler
-	pathQuery    *PathQuery
-	pendingCount func(deviceID string) int
-	acceptOpts   *websocket.AcceptOptions
+	log            *slog.Logger
+	hub            *Hub
+	authenticate   func(ctx context.Context, token string) (*model.Device, error)
+	heartbeat      time.Duration
+	offlineAfter   time.Duration
+	handler        FrameHandler
+	pathQuery      *PathQuery
+	workspaceProxy *WorkspaceProxy
+	pendingCount   func(deviceID string) int
+	acceptOpts     *websocket.AcceptOptions
 
 	now    func() time.Time
 	connID atomic.Int64
@@ -101,16 +108,17 @@ func NewGateway(opts GatewayOptions) *Gateway {
 		offline = 3 * hb
 	}
 	return &Gateway{
-		log:          log,
-		hub:          opts.Hub,
-		authenticate: opts.Authenticate,
-		heartbeat:    hb,
-		offlineAfter: offline,
-		handler:      opts.Handler,
-		pathQuery:    opts.PathQuery,
-		pendingCount: opts.PendingCount,
-		acceptOpts:   opts.AcceptOptions,
-		now:          time.Now,
+		log:            log,
+		hub:            opts.Hub,
+		authenticate:   opts.Authenticate,
+		heartbeat:      hb,
+		offlineAfter:   offline,
+		handler:        opts.Handler,
+		pathQuery:      opts.PathQuery,
+		workspaceProxy: opts.WorkspaceProxy,
+		pendingCount:   opts.PendingCount,
+		acceptOpts:     opts.AcceptOptions,
+		now:            time.Now,
 	}
 }
 
@@ -176,7 +184,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := websocket.Accept(w, r, g.acceptOpts)
 	if err != nil {
-		g.log.Warn("WS 升级失败", "device_id", dev.ID, "err", err)
+		// remote 必记：升级失败可能是同一客户端在密集重试（端侧连不上时就是这样），
+		// 只有 device_id 时无法区分「一台设备偶发失败」与「同一来源疯狂重连」。
+		g.log.Warn("WS 升级失败",
+			"device_id", dev.ID, "remote", r.RemoteAddr, "err", err)
 		return
 	}
 	conn.SetReadLimit(wsReadLimit)
@@ -206,7 +217,30 @@ func (g *Gateway) serve(c *Conn) {
 	defer c.CloseWith(FrameCodeServerClosing, "连接处理结束")
 
 	g.hub.Register(c)
-	defer g.hub.Unregister(c)
+	connectedAt := time.Now()
+	// exitReason 记录读循环为什么退出（由 readLoop 填写）。
+	//
+	// 🔴 为什么必须记：`onOffline` 有两个触发点，Sweep 那条自带「设备心跳超时 +
+	// idle_s」日志，而 Unregister 这条**此前完全没有日志**。于是线上只能看到
+	// 结果（「设备离线，进行中的对话已中断」），看不到原因（连接断了/读超时/正常关闭）。
+	// 2026-12 实测事故就卡在这里：用户设备实际一直在线、两侧都没重启，
+	// 却没有任何证据能解释「为什么判了离线」，只能靠反推。
+	exitReason := "unknown"
+	defer func() {
+		// 🚨 只在**真正注销了当前连接**时记这条：被新连接顶替的旧连接 Unregister
+		// 会返回 false（hub 有 cur != c 保护），若也记日志，重连风暴会刷出一堆
+		// 误导性的「判定离线」，反而掩盖真问题。
+		if g.hub.Unregister(c) {
+			g.log.Warn("设备连接已注销，判定离线",
+				"device_id", c.DeviceID(),
+				"reason", exitReason,
+				"remote", c.RemoteAddr(),
+				"connected_for", time.Since(connectedAt).Round(time.Millisecond).String())
+		} else {
+			g.log.Info("旧连接已注销（当前连接已由新连接接管）",
+				"device_id", c.DeviceID(), "reason", exitReason)
+		}
+	}()
 
 	// 握手确认：下发心跳节奏与协议版本，端侧据此驱动 ping
 	c.Send(MustEnvelope(MsgWelcome, "", WelcomePayload{
@@ -219,20 +253,34 @@ func (g *Gateway) serve(c *Conn) {
 	}))
 
 	// 读循环阻塞直到连接关闭
-	g.readLoop(c)
+	exitReason = g.readLoop(c)
 }
 
+// 读循环退出原因（写进日志的 reason 字段，便于直接定案）。
+const (
+	exitReasonNormalClose  = "normal_close"     // 对端正常关闭 / ctx 取消
+	exitReasonPolicy       = "policy_violation" // 策略关闭
+	exitReasonReadTimeout  = "read_timeout"     // 读超时：offlineAfter+heartbeat 内无任何帧
+	exitReasonReadError    = "read_error"       // 底层读错误（网络断开 / 端侧进程退出）
+	exitReasonCtxDone      = "ctx_done"         // 连接 ctx 已取消（服务端关闭）
+	exitReasonFatalFrame   = "fatal_frame"      // 收到 fatal 帧后主动断开
+	exitReasonServerClosed = "server_closing"   // 服务端正在关闭
+)
+
 // readLoop 单协程独占读取（coder/websocket 要求同一连接只有一个读协程）。
-func (g *Gateway) readLoop(c *Conn) {
+//
+// 返回值为**退出原因**（见 exitReason* 常量），由 serve 记入离线日志。
+func (g *Gateway) readLoop(c *Conn) string {
 	ctx := c.ctx
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return exitReasonCtxDone
 		default:
 		}
 
-		readCtx, cancel := context.WithTimeout(ctx, g.offlineAfter+g.heartbeat)
+		readTimeout := g.offlineAfter + g.heartbeat
+		readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 		typ, data, err := c.ws.Read(readCtx)
 		cancel()
 		if err != nil {
@@ -241,12 +289,21 @@ func (g *Gateway) readLoop(c *Conn) {
 			case errors.Is(err, context.Canceled), status == websocket.StatusNormalClosure,
 				status == websocket.StatusGoingAway:
 				g.log.Info("设备长连接正常关闭", "device_id", c.DeviceID())
+				return exitReasonNormalClose
 			case status == websocket.StatusPolicyViolation:
 				g.log.Warn("设备长连接被策略关闭", "device_id", c.DeviceID(), "code", int(status))
+				return exitReasonPolicy
+			case errors.Is(err, context.DeadlineExceeded):
+				// 读超时：在 offlineAfter+heartbeat 窗口内一帧都没收到。
+				// 与 Sweep 的「心跳超时」区分：那是巡检主动判的，这是读阻塞到期。
+				g.log.Warn("设备长连接读超时（窗口内无任何帧）",
+					"device_id", c.DeviceID(), "window", readTimeout.String())
+				return exitReasonReadTimeout
 			default:
-				g.log.Info("设备长连接中断", "device_id", c.DeviceID(), "err", err)
+				// 非正常断连属故障，必须 Warn（原为 Info，会被 WARN 级别配置整段过滤）。
+				g.log.Warn("设备长连接中断", "device_id", c.DeviceID(), "err", err)
+				return exitReasonReadError
 			}
-			return
 		}
 		if typ != websocket.MessageText {
 			g.log.Debug("忽略非文本帧", "device_id", c.DeviceID(), "type", typ)
@@ -281,7 +338,7 @@ func (g *Gateway) readLoop(c *Conn) {
 			}))
 		}
 		if fatal {
-			return
+			return exitReasonFatalFrame
 		}
 	}
 }
@@ -365,10 +422,57 @@ func (g *Gateway) handleFrame(c *Conn, env Envelope) (fatal bool, err error) {
 		// 服→端方向的帧被端侧上行发送 → 协议误用
 		return false, apperr.New(apperr.CodeInternal, "该帧类型不应由端侧发送")
 
+	case MsgWorkspaceInvokeResult:
+		// 能力原语应答：按 req_id 配对投递给等待者（与 fs.list.result 同构）。
+		//
+		// 无等待者是**正常**情况（请求已超时被清理，端侧迟到应答）——
+		// 一次工具调用可能连发多个原语，超时后的迟到应答不该刷日志。
+		var res WorkspaceInvokeResultPayload
+		if dErr := env.Decode(&res); dErr != nil {
+			return false, dErr
+		}
+		if g.workspaceProxy != nil {
+			g.workspaceProxy.Deliver(env.ID, res)
+		}
+		return false, nil
+
+	case MsgWorkspaceInvoke:
+		// 服→端方向的帧被端侧上行发送 → 协议误用
+		return false, apperr.New(apperr.CodeInternal, "该帧类型不应由端侧发送")
+
 	case MsgError:
+		// 端侧回报错误帧（无法产出业务应答时的通用拒绝通道）。
+		//
+		// 🚨 这里**必须**唤醒等待者，只打日志是不够的：
+		//    非任务帧（fs.list / workspace.invoke）的请求-应答是「服务端发帧 → 阻塞等
+		//    通道」的形态，通道只由对应的 *.result 帧投递。若 Error 帧只记日志，
+		//    等待者会一直阻塞到超时（fs.list 3 秒 / workspace.invoke 10 秒），
+		//    然后对外报「设备超时」——把「端侧毫秒级明确拒绝」谎报成「设备慢」，
+		//    三种本质不同的故障（未实现能力 / 帧不合法 / 真挂死）被压成同一句文案，
+		//    用户只会反复重试一个必然失败的请求（2026-12 实测：
+		//    todo 写入报 fs.host_timeout，真实原因是端侧未装配能力）。
+		//
+		//    这与 harness_desktop `supervisor.rs` 的历史事故**同源而方向相反**：
+		//    端侧那次是「收到非预期帧后不唤醒本地等待者，进程空转僵死」，
+		//    本次是「收到 Error 帧后不唤醒服务端等待者，任务空等超时」。
+		//    教训一致：**任何终结帧都必须有对应的唤醒动作**，否则超时掩盖真相。
+		//
+		// 配对依据：env.ID 是端侧逐字回显的 req_id（端侧 spawn_reply 用 &env.id
+		// 构造信封，error_envelope 同样回显），因此能可靠配对。端侧主动上报的
+		// 无主 Error 帧（ID 为空或与在途请求无关）会命中「无等待者」分支并静默。
 		var ep ErrorPayload
 		_ = env.Decode(&ep)
-		g.log.Warn("端侧回报错误帧", "device_id", c.DeviceID(), "code", ep.Code, "msg", ep.Message)
+		g.log.Warn("端侧回报错误帧",
+			"device_id", c.DeviceID(), "req_id", env.ID,
+			"code", ep.Code, "msg", ep.Message)
+		// 两个等待者池都试一次：Error 帧不带业务类型，服务端只能按 req_id 反查。
+		// 先后顺序无关（req_id 全局唯一），命中者返回 true；两者都可能未装配（nil）。
+		if g.pathQuery != nil {
+			g.pathQuery.DeliverError(env.ID, ep.Code, ep.Message)
+		}
+		if g.workspaceProxy != nil {
+			g.workspaceProxy.DeliverError(env.ID, ep.Code, ep.Message)
+		}
 		return ep.Fatal, nil
 	}
 

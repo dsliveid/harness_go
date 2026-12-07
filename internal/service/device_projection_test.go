@@ -1,4 +1,4 @@
-package service
+﻿package service
 
 import (
 	"context"
@@ -125,7 +125,7 @@ func TestReplacePluginKeysAndSetPluginKeysOnStore(t *testing.T) {
 	svc, _ := newDeviceTestService(t)
 	ctx := context.Background()
 
-	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "装机机", model.DeviceKindDesktop)
+	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "装机机", model.DeviceKindDesktop, "")
 	if err != nil {
 		t.Fatalf("生成配对码失败: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestPairWithoutPluginCapsStillSucceedsButProjectionEmpty(t *testing.T) {
 	svc, _ := newDeviceTestService(t)
 	ctx := context.Background()
 
-	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "无清单机", model.DeviceKindDesktop)
+	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "无清单机", model.DeviceKindDesktop, "")
 	if err != nil {
 		t.Fatalf("生成配对码失败: %v", err)
 	}
@@ -245,7 +245,7 @@ func TestReplaceCapabilitiesFromHelloUpdatesProjection(t *testing.T) {
 	svc, _ := newDeviceTestService(t)
 	ctx := context.Background()
 
-	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "hello机", model.DeviceKindDesktop)
+	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "hello机", model.DeviceKindDesktop, "")
 	if err != nil {
 		t.Fatalf("生成配对码失败: %v", err)
 	}

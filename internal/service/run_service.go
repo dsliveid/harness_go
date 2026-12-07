@@ -359,8 +359,9 @@ func (s *RunService) resolveToolPolicy(ctx context.Context, sess *model.Session)
 	// 内置服务端空间：恒在线（它就是服务端自身），不参与设备在线判定。
 	if ws.ID == store.BuiltinWorkspaceServerID {
 		if ws.Kind == model.WorkspaceKindMobile {
-			// 移动端工作空间：仅纯对话（2026-11 产品决策收紧）。
-			return agent.ToolPolicyNone, policyReasonMobile
+			// 移动端工作空间：按端侧真实申报的工具清单裁决（见 mobile_tool_policy.go）。
+			// 未申报工具 → None（与 2026-11 收紧口径逐字一致）；申报了 → readonly。
+			return mobileToolPolicyOf(ctx, s.main, ws.DeviceID)
 		}
 		// 【R1b 纯对话无工具调用】绑服务端空间但**无项目** = 纯对话。
 		//
@@ -388,12 +389,25 @@ func (s *RunService) resolveToolPolicy(ctx context.Context, sess *model.Session)
 	if dev.RevokedAt != nil {
 		return agent.ToolPolicyNone, policyReasonDeviceRevoked
 	}
-	// 移动端工作空间：仅纯对话（2026-11 产品决策收紧 → 零工具）。
+	// 移动端工作空间：按端侧真实申报的工具清单裁决（见 mobile_tool_policy.go）。
 	//
-	// 与 workspace_service.view 的同一判断同理：必须在「离线」之前返回，
-	// 否则用户会为了"等设备上线"而白等（上线后依然零工具）。
+	// 🚨 顺序铁律（改造后仍然成立）：必须在「设备离线」判断**之前**裁决。
+	// 改造前移动端恒零工具，与设备是否在线无关；改造后若设备申报了工具，离线时下面
+	// policyReasonOffline 分支会正确给出「对话已暂停」，语义比原来更准。
+	// 反之若放到离线判定之后，未申报工具的移动端会拿到「恢复在线后自动可用」的误导文案
+	// ——那正是 workspace_service.go:354-358 记载的历史坑。
 	if ws.Kind == model.WorkspaceKindMobile {
-		return agent.ToolPolicyNone, policyReasonMobile
+		p, reason := mobileToolPolicyOf(ctx, s.main, ws.DeviceID)
+		if p == agent.ToolPolicyNone {
+			return p, reason
+		}
+		// 🚨 申报了工具也不得跳过在线判定：移动端没有本地执行面，离线即无宿主。
+		// 并且这里必须**显式**返回 readonly —— 掉到函数末尾的 `return Full` 会让
+		// 移动端拿到全量工具（write/command 全开），是本改造最高危的错误路径。
+		if s.hub == nil || !s.hub.Online(ws.DeviceID) {
+			return agent.ToolPolicyNone, policyReasonOffline
+		}
+		return agent.ToolPolicyReadonly, ""
 	}
 	if s.hub == nil || !s.hub.Online(ws.DeviceID) {
 		return agent.ToolPolicyNone, policyReasonOffline

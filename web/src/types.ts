@@ -3,7 +3,7 @@ export type Role = 'system' | 'user' | 'assistant' | 'tool'
 export type RunStatus = 'pending' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
 export type Risk = 'readonly' | 'write' | 'command' | 'danger'
 export type AccessMode = 'confirm' | 'full'
-export type ToolStatus = 'pending' | 'running' | 'ok' | 'error' | 'denied' | 'cancelled'
+export type ToolStatus = 'pending' | 'running' | 'ok' | 'error' | 'timeout' | 'denied' | 'cancelled'
 export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny'
 
 // ============ 工作空间（服务端大脑 + 多客户端接入） ============

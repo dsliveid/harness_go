@@ -288,6 +288,10 @@ func (h *Hub) Sweep() int {
 		h.log.Warn("设备心跳超时",
 			"device_id", v.conn.DeviceID(),
 			"idle_s", int(v.idle.Seconds()),
+			// offline_after_s 一并输出：若它被配置得过小（或 0），
+			// 本告警会无端频繁触发，光看 idle_s 无法判断是「设备没发心跳」
+			// 还是「阈值本身就设错了」。
+			"offline_after_s", int(h.offlineAfter.Seconds()),
 			"remote", v.conn.RemoteAddr())
 		v.conn.CloseWith(FrameCodeOfflineTimeout, "心跳超时（超过 offline_after_s 无帧）")
 		if h.onOffline != nil {

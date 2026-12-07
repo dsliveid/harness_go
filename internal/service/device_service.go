@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -235,6 +236,11 @@ type PairCodeView struct {
 	TTLSec     int              `json:"ttl_s"`
 	DeviceName string           `json:"device_name,omitempty"`
 	DeviceKind model.DeviceKind `json:"device_kind,omitempty"`
+	// WorkspaceID 本码兑换后要绑定的工作空间（空 = 不指定，配对后自动新建）。
+	//
+	// 回传给前端是为了让管理端在码卡片上显示「配对后将绑定到 X」——用户需要
+	// 在端侧输码之前确认这件事，否则只能事后去工作空间面板猜发生了什么。
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 // IssuePairCode 生成 6 位配对码（TTL 120s，一次性消费）。
@@ -242,20 +248,141 @@ type PairCodeView struct {
 // userID 是授权者（签发配对码时的登录账号）。它由**需鉴权**的 handler 传入，
 // 是「配对成功后免二次登录」的唯一身份来源：兑换时据此签发对应用户会话。
 // 传空串合法（不携带授权身份），此时端侧配对后仍需登录。
-func (s *DeviceService) IssuePairCode(ctx context.Context, userID, deviceName string, kind model.DeviceKind) (*PairCodeView, error) {
+//
+// workspaceID 非空表示「配对成功后把该工作空间绑定给新设备」。校验放在签发时
+// （而不是等配对时才发现不能用）：此刻有登录态、有空间列表，能立刻给出可读错误；
+// 端侧配对只有 6 位码，报「空间不合法」对用户毫无意义。
+func (s *DeviceService) IssuePairCode(ctx context.Context, userID, deviceName string, kind model.DeviceKind, workspaceID string) (*PairCodeView, error) {
 	if !s.enabled {
 		return nil, apperr.New(apperr.CodeDeviceDisabled, "设备配对功能未启用")
+	}
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID != "" {
+		if err := s.validatePairTargetWorkspace(ctx, wsID, kind); err != nil {
+			return nil, err
+		}
 	}
 	pc, err := s.pairCodes.Issue(ctx, deviceName, kind, userID)
 	if err != nil {
 		return nil, err
 	}
+	pc.WorkspaceID = wsID
+	// Issue 已把行写进库（workspace_id 为空串），这里补写目标空间。
+	// 之所以直接走仓储而不是给 PairCodeIssuer.Issue 加参数：
+	// 签发的语义是「生成一个随机码」，而「码要绑定哪个空间」是业务选择，
+	// 且校验已在本方法上半段完成 —— 让它保持窄接口（PairCodeStore）零扩张。
+	if wsID != "" {
+		if err := s.main.PairCodes().SetWorkspace(ctx, pc.Code, wsID); err != nil {
+			return nil, err
+		}
+	}
 	return &PairCodeView{
+		Code:        pc.Code,
+		ExpiresAt:   pc.ExpiresAt,
+		TTLSec:      int(s.pairCodes.TTL() / time.Second),
+		DeviceName:  pc.DeviceName,
+		DeviceKind:  pc.DeviceKind,
+		WorkspaceID: wsID,
+	}, nil
+}
+
+// validatePairTargetWorkspace 校验配对码指定的目标工作空间可用（签发时一次性把关）。
+//
+// 三条判据（缺一不可，全部在签发时给出可读错误）：
+//   - 空间存在：不存在 → 404（用户可能在另一个标签页删了它）；
+//   - 空间未绑定：已绑定 → 409。**不能**允许抢占：那会把另一台正在用的设备挤掉；
+//   - 形态匹配：kind 不一致 → 400，复用 checkKindMatchesDevice（提权防线，不另写一套）。
+//
+// deviceName / kind 都为空时（端侧自行上报形态）跳过形态校验：此时还不知道
+// 端侧会报什么 kind，配对时 Pair 会用真实的 Device.Kind 再校验一次，
+// 那一次才是权威（本方法只是「尽量早点告诉用户」，不是安全边界）。
+func (s *DeviceService) validatePairTargetWorkspace(ctx context.Context, workspaceID string, kind model.DeviceKind) error {
+	if s.main == nil {
+		return nil
+	}
+	ws, err := s.main.Workspaces().Get(ctx, workspaceID)
+	if err != nil {
+		return wrapStoreErr(err, apperr.CodeNotFound, "指定的工作空间不存在")
+	}
+	if strings.TrimSpace(ws.DeviceID) != "" {
+		return apperr.New(apperr.CodeConflict, "工作空间 %s 已绑定设备 %s，请先解绑归属", workspaceID, ws.DeviceID)
+	}
+	if kind.Valid() {
+		if want, ok := workspaceKindForDevice(kind); ok && want != ws.Kind {
+			return invalidArg("工作空间 %s 的类型是 %s，与设备类型 %s 不匹配（该设备需要 %s 空间）",
+				workspaceID, ws.Kind, kind, want)
+		}
+	}
+	return nil
+}
+
+// 配对码状态三态（服务端唯一真源，前端不做任何启发式推断）。
+const (
+	// PairCodeStatusPending 仍在有效期内且未被兑换。
+	PairCodeStatusPending = "pending"
+	// PairCodeStatusConsumed 已被兑换（Consume 写入了 consumed_at）——码即时失效。
+	PairCodeStatusConsumed = "consumed"
+	// PairCodeStatusExpired 未被兑换但已过 TTL。
+	PairCodeStatusExpired = "expired"
+)
+
+// PairCodeStatusView 单个配对码的当前状态（管理端轮询用）。
+//
+// 存在的理由：`Consume` 是原子 UPDATE，码被兑换的那一瞬间就再也查不出「为什么不能用了」，
+// 而管理端只拿到签发时的 {code, expires_at, ttl_s}，只能靠本地倒计时猜 ——
+// 于是「端侧配对成功、服务端仍显示还有 100s 可用」成为必然现象。
+type PairCodeStatusView struct {
+	Code      string `json:"code"`
+	Status    string `json:"status"` // pending / consumed / expired
+	TTLSec    int    `json:"ttl_s"`
+	ExpiresAt int64  `json:"expires_at"`
+	// ConsumedAt 兑换时刻（Unix 毫秒），仅 status=consumed 时出现。
+	ConsumedAt *int64 `json:"consumed_at,omitempty"`
+}
+
+// PairCodeStatus 查询配对码当前状态（只读，不产生任何副作用）。
+//
+// 鉴权语义（防枚举，必须与 Pair 保持同一错误码）：
+//   - 码形状非法 / 不存在 / **不属于调用者** → 一律 apperr.CodeDevicePairCodeInvalid。
+//     之所以不区分，是因为本端点若不设防，就等于给 6 位码空间开了一个不限流的探测口。
+//   - 历史码（user_id 为空串）同样视为「不属于任何人」→ invalid：它没有可校验的归属，
+//     若放行则任意登录用户都能读走别人窗口内的码（虽然读到码本身也换不了设备，
+//     但会泄露"某人正在配对新设备"这一事实，且无收益，故一律拒绝）。
+//
+// 状态推导：consumed_at 非空 → consumed；否则 expires_at <= now → expired；否则 pending。
+// 三个分支互斥且穷尽，判定只发生在这里，前端仅消费结果。
+func (s *DeviceService) PairCodeStatus(ctx context.Context, userID, code string) (*PairCodeStatusView, error) {
+	if !s.enabled {
+		return nil, apperr.New(apperr.CodeDeviceDisabled, "设备配对功能未启用")
+	}
+	owner := strings.TrimSpace(userID)
+	pc, err := s.pairCodes.Status(ctx, code)
+	if err != nil {
+		if errors.Is(err, device.ErrPairCodeInvalid) || errors.Is(err, store.ErrNotFound) {
+			return nil, apperr.New(apperr.CodeDevicePairCodeInvalid, "配对码无效或已过期")
+		}
+		return nil, err
+	}
+	if owner == "" || pc.UserID != owner {
+		return nil, apperr.New(apperr.CodeDevicePairCodeInvalid, "配对码无效或已过期")
+	}
+
+	now := s.pairCodes.Now()
+	status := PairCodeStatusPending
+	var consumedAt *int64
+	switch {
+	case pc.ConsumedAt != nil:
+		status = PairCodeStatusConsumed
+		consumedAt = pc.ConsumedAt
+	case pc.ExpiresAt <= now:
+		status = PairCodeStatusExpired
+	}
+	return &PairCodeStatusView{
 		Code:       pc.Code,
-		ExpiresAt:  pc.ExpiresAt,
+		Status:     status,
 		TTLSec:     int(s.pairCodes.TTL() / time.Second),
-		DeviceName: pc.DeviceName,
-		DeviceKind: pc.DeviceKind,
+		ExpiresAt:  pc.ExpiresAt,
+		ConsumedAt: consumedAt,
 	}, nil
 }
 
@@ -358,14 +485,18 @@ func (s *DeviceService) Pair(ctx context.Context, clientKey string, req PairRequ
 			d.ID, nil)
 	}
 	s.limiter.reset(key)
-	// 自动为一个执行面客户端建工作空间（协议 §2.4.4）。
+	// 认领配对码指定的工作空间（若有）：这一跳必须在自动建空间**之前**。
 	//
-	// 只对 desktop / mobile 建：这两种形态在 WorkspaceKind 中有等价取值；
-	// tablet / cli / browser 无对应语义，需要时手工创建。
+	// 为什么必须在前面：ensureWorkspaceForDevice 的任务是「保证本设备有空间」，
+	// 一旦它先跑了就会建出 ws-<新deviceID>，随后认领会因为「新设备已有空间」而
+	// 语义冲突。所以顺序是「先按用户选择改绑 → 没选成就保证有空间」。
 	//
-	// 幂等：按 device_id 先查后建。失败只记日志不阻断配对——配对是主链路，
-	// 工作空间缺失可用手工补建兜底，不能让用户卡在"配不上对"。
-	s.ensureWorkspaceForDevice(ctx, d)
+	// 认领失败（空间已被别的设备抢占 / 已删除 / kind 不匹配）一律**降级为自动新建**，
+	// 绝不阻断配对：配对是主链路，用户可以在管理端事后重新绑定。
+	claimed := s.claimPairCodeWorkspace(ctx, d, pc.WorkspaceID)
+	if !claimed {
+		s.ensureWorkspaceForDevice(ctx, d)
+	}
 	return &PairResult{
 		DeviceID:        d.ID,
 		DeviceToken:     plain,
@@ -373,6 +504,65 @@ func (s *DeviceService) Pair(ctx context.Context, clientKey string, req PairRequ
 		ProtocolVersion: d.ProtocolVersion,
 		OwnerUserID:     pc.UserID,
 	}, nil
+}
+
+// claimPairCodeWorkspace 把配对码指定的工作空间改绑到刚配对的设备（成功返回 true）。
+//
+// 这是「设备解绑 → 重新配对时保住原空间的会话/项目」的唯一实现路径。
+// 全部失败情形都返回 false 且不返回错误 —— 调用方据此降级为自动新建空间：
+//   - workspaceID 为空：本次配对没指定空间（历史行为）；
+//   - 空间不存在 / 已被删除：用户可能在签发码之后把空间删了；
+//   - kind 形态不匹配：**提权防线**，desktop 空间绝不能落到 mobile 设备上
+//     （反之亦然），宁可新建也绝不越界；
+//   - 空间已被别的设备占用：AssignDeviceIfUnbound 的条件 UPDATE 在库层原子裁决。
+func (s *DeviceService) claimPairCodeWorkspace(ctx context.Context, d *model.Device, workspaceID string) bool {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" || d == nil || s.main == nil {
+		return false
+	}
+	ws, err := s.main.Workspaces().Get(ctx, workspaceID)
+	if err != nil || ws == nil {
+		logDeviceWarn("配对码指定的工作空间不存在，降级为自动建空间", d.ID, nil)
+		return false
+	}
+	// 🚨 与手工绑定共用同一道形态校验（workspace_service.checkKindMatchesDevice 的
+	// 判据由 workspaceKindForDevice 提供）。此处**不得**另写一套映射：
+	// 两套映射一旦漂移，就会出现「手工绑定拒绝、配对认领放行」的提权缺口。
+	if want, ok := workspaceKindForDevice(d.Kind); ok && want != ws.Kind {
+		logDeviceWarn("配对码指定的工作空间形态与设备不匹配，降级为自动建空间", d.ID, nil)
+		return false
+	}
+	claimed, err := s.main.Workspaces().AssignDeviceIfUnbound(ctx, workspaceID, d.ID)
+	if err != nil {
+		logDeviceWarn("认领工作空间归属失败，降级为自动建空间", d.ID, err)
+		return false
+	}
+	if !claimed {
+		logDeviceWarn("配对码指定的工作空间已被占用，降级为自动建空间", d.ID, nil)
+	}
+	return claimed
+}
+
+// releaseWorkspaceOfDevice 设备解绑时自动释放其工作空间归属（「解绑即释放」）。
+//
+// 为什么必须做：工作空间的 device_id 指向的是**配对时生成**的设备 ID，而重新配对
+// 必然产生新 ID（Pair 内 newID()）。若不释放，旧空间会永久停在「绑定的设备已解绑」
+// 状态：既删不掉（已绑定）、又绑不回来（旧 ID 不复用），用户只剩手工删空间一条路。
+//
+// 失败只记日志**不阻断吊销**：解绑是主链路（令牌必须立刻失效），空间释放可以
+// 由管理端手工「解绑归属」兜底。
+func (s *DeviceService) releaseWorkspaceOfDevice(ctx context.Context, deviceID string) {
+	if s.main == nil || strings.TrimSpace(deviceID) == "" {
+		return
+	}
+	n, err := s.main.Workspaces().ReleaseByDeviceID(ctx, deviceID)
+	if err != nil {
+		logDeviceWarn("设备解绑后释放工作空间归属失败（可手工解绑兜底）", deviceID, err)
+		return
+	}
+	if n > 0 {
+		logDeviceWarn(fmt.Sprintf("设备解绑：已自动释放 %d 个工作空间的归属", n), deviceID, nil)
+	}
 }
 
 // ensureWorkspaceForDevice 配对后为设备创建对应工作空间（幂等，失败不阻断）。
@@ -512,7 +702,7 @@ func partitionPluginKeys(caps []model.Capability) []string {
 // 三条边界必须守住：
 //   - 入参自带 `plugin:` 前缀 → 不重复加前缀（幂等，容忍调用方口径漂移）；
 //   - 重复 key → 去重（capabilities 表 (device_id,name) 唯一，重复插入会事务失败）；
-//   - 空串 / 纯空白 → 跳过（避免写出 name='' 的脏行）。
+//   - 空串 / 纯空白 → 跳过（避免写出 name=” 的脏行）。
 //
 // 返回：待写回的全量能力项（协议能力原样 + 既有插件项 + 本次插件项）与本次写入的裸 key 列表。
 func mergePluginCaps(existing []model.Capability, keys []string) ([]model.Capability, []string) {
@@ -694,6 +884,11 @@ func (s *DeviceService) Revoke(ctx context.Context, deviceID string) error {
 	if err := s.main.Devices().Revoke(ctx, deviceID, store.NowMillis()); err != nil {
 		return wrapStoreErr(err, apperr.CodeDeviceNotFound, "设备不存在或已吊销")
 	}
+	// 「解绑即释放归属」：先释放空间，再广播（否则观察面拿到的仍是旧归属）。
+	//
+	// 顺序在此处不重要（两者互不依赖），但显式写在广播前更符合直觉：
+	// 订阅者收到 device.revoked 后立刻拉 /workspaces，必须看到已释放的状态。
+	s.releaseWorkspaceOfDevice(ctx, deviceID)
 	s.notifyRevoked(ctx, deviceID)
 	return nil
 }
@@ -725,6 +920,9 @@ func (s *DeviceService) RevokeSelf(ctx context.Context, plainToken string) error
 		// 令牌不存在或早已吊销：目标状态（本机不再绑定）已达成。
 		return nil
 	}
+	// 端侧自我解约同样释放空间归属：这是「双向解绑」里最常走的一条路径，
+	// 若此处不释放，用户从桌面端点「解除本机绑定」后仍会看到僵尸工作空间。
+	s.releaseWorkspaceOfDevice(ctx, id)
 	s.notifyRevoked(ctx, id)
 	return nil
 }

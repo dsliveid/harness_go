@@ -7,11 +7,94 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"harness-go/internal/apperr"
 )
+
+// ⑦ Error 帧必须唤醒等待者：List 立即返回「端侧不具备能力」，而不是等满 3 秒报超时。
+//
+// 原缺陷：网关的 MsgError 分支只打日志不唤醒，导致端侧毫秒级的明确拒绝
+// 被压成 3 秒后的 fs.host_timeout（用户反复重试必然失败的请求）。
+func TestPathQueryDeliverErrorWakesWaiter(t *testing.T) {
+	q, c, _ := newPathQueryEnv(t, "dev-1")
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := q.List(context.Background(), "dev-1", `D:\x`)
+		errCh <- err
+	}()
+	var env Envelope
+	for i := 0; i < 200; i++ {
+		if len(c.sent) > 0 {
+			env = c.sent[0]
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if env.ID == "" {
+		t.Fatal("未观察到 fs.list 帧，无法配对")
+	}
+
+	start := time.Now()
+	if ok := q.DeliverError(env.ID, FrameCodeBadFrame, "帧字段缺失"); !ok {
+		t.Fatal("命中等待者时 DeliverError 应返回 true")
+	}
+	var err error
+	select {
+	case err = <-errCh:
+	case <-time.After(time.Second):
+		t.Fatal("Error 帧未唤醒等待者（仍在等 3 秒超时）")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("应被立即唤醒，实际耗时 %s", elapsed)
+	}
+	if err == nil {
+		t.Fatal("Error 帧唤醒后必须返回错误，不得返回空列表")
+	}
+	code := errCode(err)
+	if code == apperr.CodeFSHostTimeout {
+		t.Fatalf("端侧当场拒绝不得退化成超时，实际 %s", code)
+	}
+	if code != apperr.CodeFSHostUnsupported {
+		t.Fatalf("应映射为 fs.host_unsupported，实际 %s", code)
+	}
+	// 归因：文案必须带端侧原始 code，否则「帧不合法」与「未实现」无法区分。
+	if !strings.Contains(err.Error(), FrameCodeBadFrame) {
+		t.Fatalf("文案应携带端侧原始 code，实际 %q", err.Error())
+	}
+	// 失败快照不该被污染成「迟到应答」（该请求根本没超时）。
+	if state, ok := q.FailureSnapshot("dev-1"); ok && state.SawLateReply {
+		t.Fatalf("未超时的 Error 帧不该被记成迟到应答: %+v", state)
+	}
+	if q.Pending() != 0 {
+		t.Fatalf("唤醒后等待者必须被清理，实际残留 %d", q.Pending())
+	}
+}
+
+// ⑧ 无等待者的 Error 帧 → 返回 false，静默（迟到帧是常态）。
+func TestPathQueryDeliverErrorUnknownReqID(t *testing.T) {
+	q, _, _ := newPathQueryEnv(t, "dev-1")
+	if ok := q.DeliverError("no-such-req", FrameCodeBadFrame, "x"); ok {
+		t.Fatal("未注册的 reqID 应返回 false")
+	}
+	var nilQuery *PathQuery
+	if ok := nilQuery.DeliverError("req-1", "unsupported", "x"); ok {
+		t.Fatal("nil 实例应返回 false")
+	}
+	if ok := q.DeliverError("", FrameCodeBadFrame, "x"); ok {
+		t.Fatal("空 reqID 应返回 false")
+	}
+}
+
+// ⑨ 端侧业务应答直接带 unsupported → 同样映射为 fs.host_unsupported
+// （与 Error 帧路径口径一致，避免两条通道给出不同错误码）。
+func TestPathQueryTranslateUnsupportedCode(t *testing.T) {
+	q, _, _ := newPathQueryEnv(t, "dev-1")
+	_, err := q.translate(FsListResultPayload{Code: "unsupported", Error: "未装配 fs.list"}, "dev-1")
+	assertAppErrCode(t, err, apperr.CodeFSHostUnsupported)
+}
 
 // ============ 目录列举 RPC（L1）回归测试 ============
 //

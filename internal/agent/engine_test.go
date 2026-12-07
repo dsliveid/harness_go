@@ -1022,3 +1022,97 @@ func TestExecuteRejectsEmptyIDs(t *testing.T) {
 		t.Fatal("空 RunID/SessionID 应报错")
 	}
 }
+
+// TestExecToolLinksEventToMessage 钉死 tool_events.message_id 的关联落库。
+//
+// 为什么必须锁死：前端历史回放要靠 message_id 把 tool_events.status 挂回工具卡片。
+// 若这里退化成空串，服务端就无法精确关联 → 前端拿不到状态 → 只能猜文案
+// → 重新掉回「执行失败却显示成功」的旧缺陷（2026-12 实测 5 次失败全显示成功）。
+func TestExecToolLinksEventToMessage(t *testing.T) {
+	provider := &fakeProvider{rounds: [][]llm.Chunk{
+		{
+			{ToolCall: &llm.ToolCallDelta{Index: 0, ID: "call_1", Name: "echo"}},
+			{ToolCall: &llm.ToolCallDelta{Index: 0, ArgumentsDelta: `{"msg":"hi"}`}},
+		},
+		{{Delta: "完成"}},
+	}}
+	tools := &fakeTools{result: ToolRunResult{Status: model.ToolOK, ResultJSON: `{"ok":true}`}}
+	eng, sdb, _, _ := newTestEngine(t, provider, func(d *Deps) { d.Tools = tools })
+
+	if err := eng.Execute(context.Background(), baseRunRequest()); err != nil {
+		t.Fatalf("Execute 失败: %v", err)
+	}
+	if len(sdb.toolEvents) != 1 {
+		t.Fatalf("应有 1 条工具事件，得到 %d", len(sdb.toolEvents))
+	}
+	ev := sdb.toolEvents[0]
+	if ev.MessageID == "" {
+		t.Fatal("tool_events.message_id 不得为空（前端靠它关联状态，空值即复发「失败显示成功」）")
+	}
+	// 必须精确等于那条 tool 消息的 ID，而不是随手一个新 ID
+	var toolMsg *model.Message
+	for _, m := range sdb.messages {
+		if m.Role == model.RoleTool {
+			toolMsg = m
+			break
+		}
+	}
+	if toolMsg == nil {
+		t.Fatal("未找到 tool 消息")
+	}
+	if ev.MessageID != toolMsg.ID {
+		t.Fatalf("message_id 应精确指向 tool 消息的 ID：事件 %q vs 消息 %q", ev.MessageID, toolMsg.ID)
+	}
+}
+
+// TestExecToolFailureCarriesPrefix 端侧失败必须带统一前缀回灌给模型。
+//
+// status != ok（超时/路径越界/拒绝）时，旧实现把裸错误码（`timeout: 执行超时`）
+// 直接回灌，导致 isToolFailure 判不出失败 → 失败计数清零 → 自纠提示与重复调用闸门
+// 对端侧失败完全失效（模型可无限重试同一失败调用）。
+func TestExecToolFailureCarriesPrefix(t *testing.T) {
+	provider := &fakeProvider{rounds: [][]llm.Chunk{
+		{
+			{ToolCall: &llm.ToolCallDelta{Index: 0, ID: "call_1", Name: "glob"}},
+			{ToolCall: &llm.ToolCallDelta{Index: 0, ArgumentsDelta: `{"pattern":"**/go.mod"}`}},
+		},
+		{{Delta: "换绝对路径再试"}},
+	}}
+	// 模拟端侧超时：ResultJSON 为空，只有裸错误码
+	tools := &fakeTools{result: ToolRunResult{
+		Status:      model.ToolTimeout,
+		Error:       "timeout: 执行超时",
+		Executor:    model.ExecutorDevice,
+		DeviceID:    "dev-1",
+		SourceTrust: model.TrustUntrusted,
+	}}
+	eng, sdb, _, _ := newTestEngine(t, provider, func(d *Deps) { d.Tools = tools })
+
+	if err := eng.Execute(context.Background(), baseRunRequest()); err != nil {
+		t.Fatalf("Execute 失败: %v", err)
+	}
+	var toolMsg *model.Message
+	for _, m := range sdb.messages {
+		if m.Role == model.RoleTool {
+			toolMsg = m
+			break
+		}
+	}
+	if toolMsg == nil {
+		t.Fatal("未找到 tool 消息")
+	}
+	if !strings.HasPrefix(toolMsg.Content, "工具执行失败: ") {
+		t.Fatalf("端侧失败回灌必须带统一前缀，实际 %q", toolMsg.Content)
+	}
+	// 原始错误码不得被吞掉（审计与排障都靠它）
+	if !strings.Contains(toolMsg.Content, "timeout: 执行超时") {
+		t.Fatalf("原始错误码不得丢失，实际 %q", toolMsg.Content)
+	}
+	if !isToolFailure(toolMsg) {
+		t.Fatal("该消息必须被判为失败（否则失败计数与重复拦截全部失效）")
+	}
+	// 终态仍要如实落库（timeout 不可被折叠成 error/ok）
+	if sdb.toolEvents[0].Status != model.ToolTimeout {
+		t.Fatalf("工具事件状态应为 timeout，得到 %s", sdb.toolEvents[0].Status)
+	}
+}

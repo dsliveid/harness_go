@@ -425,6 +425,89 @@ func TestGatewayPingPongAndWelcome(t *testing.T) {
 	t.Fatalf("断线后应清理在线连接，当前 %d", hub.Count())
 }
 
+// ============ 网关：Error 帧必须唤醒等待者（2026-12 缺陷修复） ============
+//
+// 端到端验证：端侧回 MsgError 时，等待者被**立即**唤醒并拿到「端侧不具备能力」
+// 语义的错误，而不是吃满超时后被误报成 fs.host_timeout。
+// 这里只覆盖 workspaceProxy（PathQuery 同口径，已有单测直接锁 DeliverError）。
+func TestGatewayErrorFrameWakesWorkspaceWaiter(t *testing.T) {
+	// ⚠️ 必须与网关共用**同一个** Hub 实例：代理靠 hub.Get 找连接下发帧，
+	//    若各建一个 hub，Invoke 会走「设备不在线」分支，用例就测不到唤醒路径。
+	hub := NewHub(HubOptions{OfflineAfter: 45 * time.Second})
+	proxy := NewWorkspaceProxy(hub, nil)
+	gw := NewGateway(GatewayOptions{
+		Hub: hub,
+		Authenticate: func(context.Context, string) (*model.Device, error) {
+			return &model.Device{ID: "dev-err", Status: model.DeviceOffline}, nil
+		},
+		Heartbeat:      15 * time.Second,
+		OfflineAfter:   45 * time.Second,
+		WorkspaceProxy: proxy,
+	})
+	srv := httptest.NewServer(http.HandlerFunc(gw.ServeHTTP))
+	defer func() {
+		srv.Close()
+		hub.CloseAll("测试结束")
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, wsURL(srv.URL, "hgd_good"), nil)
+	if err != nil {
+		t.Fatalf("WS 拨号失败: %v", err)
+	}
+	defer ws.CloseNow()
+
+	// ① 先读 welcome（握手成功 = 设备已注册进 hub，Invoke 才能下发帧）。
+	if _, _, rErr := ws.Read(ctx); rErr != nil {
+		t.Fatalf("读取 welcome 失败: %v", rErr)
+	}
+
+	// ② 后台发起原语调用（会写出一帧 workspace.invoke 并阻塞等结果）。
+	invokeErr := make(chan error, 1)
+	go func() {
+		_, iErr := proxy.Invoke(ctx, "dev-err", WorkspaceInvokePayload{
+			Op: WorkspaceOpWriteFile, Path: ".harness/memory/x.md", Data: "aGk=",
+		})
+		invokeErr <- iErr
+	}()
+
+	// ③ 收到 workspace.invoke 帧后，用**同一个 req_id** 回一个 Error 帧
+	//    （模拟端侧「帧能解析但拒绝执行」的场景）。
+	_, data, rErr := ws.Read(ctx)
+	if rErr != nil {
+		t.Fatalf("读取 workspace.invoke 失败: %v", rErr)
+	}
+	var inv Envelope
+	if uErr := json.Unmarshal(data, &inv); uErr != nil {
+		t.Fatal(uErr)
+	}
+	if inv.Type != MsgWorkspaceInvoke {
+		t.Fatalf("应下发 workspace.invoke，得到 %s", inv.Type)
+	}
+	errEnv := MustEnvelope(MsgError, inv.ID, ErrorPayload{
+		Code: FrameCodeBadFrame, Message: "端侧不认这次请求",
+	})
+	raw, _ := json.Marshal(errEnv)
+	if wErr := ws.Write(ctx, websocket.MessageText, raw); wErr != nil {
+		t.Fatalf("发送 Error 帧失败: %v", wErr)
+	}
+
+	// ④ 必须在远早于 10 秒超时之前拿到错误，且不是 fs.host_timeout。
+	select {
+	case iErr := <-invokeErr:
+		if iErr == nil {
+			t.Fatal("Error 帧唤醒后必须返回错误，绝不能成功")
+		}
+		code := apperr.From(iErr).Code
+		if code == apperr.CodeFSHostTimeout {
+			t.Fatalf("端侧当场拒绝被误报成超时（原缺陷复发），实际 %s", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Error 帧未唤醒等待者（仍在等满 10 秒超时）")
+	}
+}
+
 func TestGatewayRejectsIncompatibleProtocol(t *testing.T) {
 	hub := NewHub(HubOptions{OfflineAfter: 45 * time.Second})
 	gw := NewGateway(GatewayOptions{

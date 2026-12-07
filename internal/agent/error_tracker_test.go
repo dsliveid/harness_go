@@ -124,3 +124,35 @@ func TestIsToolFailureRecognizesExecError(t *testing.T) {
 		t.Fatal("nil 消息不得判为失败")
 	}
 }
+
+// TestIsToolFailureRecognizesDeviceErrorCodes 端侧裸错误码必须判为失败。
+//
+// 事故背景（2026-12）：端侧执行完但 status != ok 时，引擎曾直接把**裸错误码**回灌
+// （`timeout: 执行超时`、`fs.path_denied: ...`），前缀表里没有这些码 → 失败计数被清零
+// → 自纠提示与重复调用闸门对端侧失败完全失效。实测后果：glob 因盘符根全树遍历连续两次
+// 20s 超时，模型收不到任何「这是失败」的信号，差点第三次重试同样参数。
+//
+// 这条用例钉死端侧错误码必须被判为失败，防止前缀表被后续改动悄悄删减。
+func TestIsToolFailureRecognizesDeviceErrorCodes(t *testing.T) {
+	cases := map[string]bool{
+		// 实测事故里的两条原始文案（逐字取自 tool_events.error）
+		"timeout: 执行超时":                            true,
+		"fs.path_denied: 该目录不在允许的范围内：go.mod": true,
+		// 其余端侧 fs.* 与 device.* 码
+		"fs.path_not_found: 目录不存在": true,
+		"fs.host_offline: 设备不在线":  true,
+		"fs.host_timeout: 列举超时":   true,
+		"device_timeout":           true,
+		"device_offline":           true,
+		"device_unavailable":       true,
+		// 正常输出不得误判为失败
+		"go.mod 内容如下":      false,
+		"timeout_s=400 已生效": false,
+	}
+	for content, want := range cases {
+		got := isToolFailure(toolMsgFor(content))
+		if got != want {
+			t.Fatalf("isToolFailure(%q) = %v，期望 %v", content, got, want)
+		}
+	}
+}

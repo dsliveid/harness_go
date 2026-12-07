@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -41,6 +42,12 @@ type DeviceTask struct {
 	DeviceID string
 	// Timeout 覆盖默认派发超时（0 = 用派发器配置值）。
 	Timeout time.Duration
+	// WorkspaceRoot 会话工作区根（端侧机器上的绝对路径）。
+	//
+	// 仅作为端侧 glob/grep 的**默认扫描基准**（模型未传 path 时使用），
+	// 🚨 不是授权：端侧 Policy 三闸仍独立判定归属，不可解析即丢弃告警。
+	// 为空表示服务端未取到根（或解析器未装配），端侧行为与改造前一致。
+	WorkspaceRoot string
 	// OnProgress 进度回调（可选；端侧只产事件，不落库）。
 	OnProgress func(chunk string)
 }
@@ -112,10 +119,11 @@ func wantsDevice(spec toolapi.Spec) bool {
 //
 // 🚨 执行面归属铁律（D7，2026-11 定案）：req.DeviceID 非空时**绝不静默降级**。
 // 该设备离线/不可用必须返回明确的失败结果，原因有三：
-//   ① 会话绑定的是手机 A，用户预期命令在手机 A 上跑。静默降级到服务端本地
-//      等于「在错误的机器上执行」——用户完全无感，属最危险的失真；
-//   ② 端侧写文件会有真实的磁盘副作用，落到服务端 = 污染服务端工作区；
-//   ③ 失败即关闭（fail-closed）优于「看起来成功了」。
+//
+//	① 会话绑定的是手机 A，用户预期命令在手机 A 上跑。静默降级到服务端本地
+//	   等于「在错误的机器上执行」——用户完全无感，属最危险的失真；
+//	② 端侧写文件会有真实的磁盘副作用，落到服务端 = 污染服务端工作区；
+//	③ 失败即关闭（fail-closed）优于「看起来成功了」。
 //
 // 仅在 req.DeviceID 为空（服务端内置空间 / 未接入端侧的部署）时才保留旧的静默降级，
 // 因为那时「本地执行」本就是正确的执行面。
@@ -138,12 +146,38 @@ func (r *Runner) tryDevice(ctx context.Context, spec toolapi.Spec, req agent.Too
 			return deviceFailure(deviceID, "服务端未接入设备域，无法在设备 "+deviceID+" 上执行"), true
 		}
 		if !wantsDevice(spec) {
-			// 工具契约声明为服务端专属（Executor=server），却被要求在指定设备上执行：
-			// 既不能落到本地（错误机器上执行），也不能悄悄改派端侧（越权执行）。
-			// 返回可读的显式失败，让模型知道重试无用，不再反复调用。
+			// 工具契约声明为服务端专属（Executor=server），却被要求在指定设备上执行。
+			//
+			// 🚨 D1 决策（2026-12）：这类工具分两种，必须区别对待。
+			//
+			//  ① **纯服务端状态类**（create_plan / todo / record_memory / decision_* /
+			//     growth_* / subagent_* / skill_* / sop_* 等）：
+			//     它们本就不碰设备磁盘，只在服务端状态上工作 —— 允许**回落服务端本地**。
+			//     返回 ok=false 让调用方（Run 的②分支）走 runLocal，那条路径
+			//     不碰 dispatcher，因此**绝不会改派其他在线设备**。
+			//
+			//     写 `.harness/` 的那几个工具落到哪台机器，由 ctx 里的
+			//     CapabilityProxy 决定（workspace.invoke 通道）——
+			//     回落只决定「逻辑在哪跑」，不改变「文件落在哪」。
+			//
+			//  ② **需要端侧独占资源的工具**（requires 含 process）：
+			//     既不���落到本地（端侧才有进程），也不能悄悄改派端侧
+			//     （越权执行），必须显式失败让模型知道重试无用。
+			//
+			// 判定细节与实测依据见 [canFallbackToServer] 的文件头注释。
+			if canFallbackToServer(spec) {
+				// 回落服务端本地：返回 ok=false，由 Run 走 runLocal。
+				// 🔴 返回前记 debug 日志，让执行面归属可查——用户排障时
+				//    必须能区分「跑在服务端」与「跑在端侧」。
+				r.logFallbackToServer(spec.Name, deviceID)
+				return agent.ToolRunResult{}, false
+			}
+			// 需要端侧资源却声明为 server：既不能落到本地（错误机器上执行），
+			// 也不能悄悄改派端侧（越权执行）。返回可读的显式失败，
+			// 让模型知道重试无用，不再反复调用。
 			return deviceFailure(deviceID,
-				"该工具（"+orDefault(spec.Name, req.ToolName)+"）不支持在设备 "+deviceID+
-					" 上执行（未声明端侧执行能力）"), true
+				"该工具（"+orDefault(spec.Name, req.ToolName)+"）需要设备 "+
+					deviceID+" 的本地资源（如子进程），但未声明端侧执行能力"), true
 		}
 		return r.runOnDevice(ctx, spec, req, deviceID)
 	}
@@ -164,6 +198,9 @@ func (r *Runner) tryDevice(ctx context.Context, spec toolapi.Spec, req agent.Too
 		ToolEventID: req.ToolEventID,
 		ToolName:    req.ToolName,
 		Args:        json.RawMessage(req.ArgsJSON),
+		// 只在真正要派发端侧时才解析（上面的 Online() 闸已挡住无设备场景），
+		// 避免纯本地执行时多打一次会话/工作空间查询。
+		WorkspaceRoot: r.sessionWorkspaceRoot(ctx, req.SessionID),
 	})
 	switch {
 	case res.Degraded:
@@ -203,6 +240,8 @@ func (r *Runner) runOnDevice(ctx context.Context, spec toolapi.Spec, req agent.T
 		Args:        json.RawMessage(req.ArgsJSON),
 		// 显式指定：派发器只认这台设备，离线即失败，绝不回退其他在线设备。
 		DeviceID: deviceID,
+		// 同 tryDevice：工作区根仅作端侧默认扫描基准，不是授权。
+		WorkspaceRoot: r.sessionWorkspaceRoot(ctx, req.SessionID),
 	})
 	switch {
 	case errors.Is(err, ErrDeviceTaskInFlight):
@@ -287,11 +326,19 @@ func devicePayload(res DeviceTaskResult) map[string]any {
 }
 
 // failureForCtx 把 ctx 取消/超时翻译为工具结果（失败一律走 Status，不返回 error）。
+//
+// 🚨 文案纪律（2026-12 修正，勿回退）：**绝不把 `context canceled` 这类 Go sentinel
+// 字符串抛给用户** —— 它既不含可行动信息，又会让同一件事在服务端各处措辞不一
+// （历史实测：设备掉线时 todo 报「工作区能力调用被取消」、list_dir 报
+// 「端侧执行被取消: context canceled」，用户看不出是同一个原因）。
+//
+// 取消的**主流成因是 R3 设备离线自动中断**（main.go 调 runSvc.CancelByDevice），
+// 因此文案必须指向这个可行动事实：先确认设备在线，再重试整个操作。
 func failureForCtx(ctx context.Context) agent.ToolRunResult {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return failure(model.ToolTimeout, "端侧执行超时: "+ctx.Err().Error())
+		return failure(model.ToolTimeout, "端侧执行超时（设备未在时限内应答，可稍后重试）")
 	}
-	return failure(model.ToolError, "端侧执行被取消: "+ctx.Err().Error())
+	return failure(model.ToolError, "端侧执行已中断（对话已取消，或设备已离线）")
 }
 
 // orDefault 空串兜底。
@@ -300,4 +347,30 @@ func orDefault(s, def string) string {
 		return def
 	}
 	return s
+}
+
+// logFallbackToServer 记录「服务端专属工具在设备空间回落服务端本地执行」。
+//
+// 为什么要记：回落是本项目里一个容易被误解的行为——用户在「桌面端空间」里
+// 看到 `create_plan` 成功执行，很可能以为它跑在自己机器上，实际是服务端。
+// 留一条可查的痕迹，排障时能立刻区分两侧执行面。
+//
+// 🚨 级别必须是 **debug**（F2.4）：回落是正常路径（39 个 server 工具在设备空间
+// 每次调用都会走这里），用 info 会让日志面板被这条流水账刷满，反而淹没真正的
+// 异常。排障时用 `PATCH /api/v1/logs/config {"level":"debug"}` 热调即可看到
+// （slog.LevelVar 免重启，见 cmd/harness-go/main.go:179-180）。
+//
+// 字段固定为 `event` / `tool_name` / `device_id`：
+//   - `tool_name`：知道是哪个工具回落的（区分 plan 与 memory 的写盘路径）；
+//   - `device_id`：知道是**哪个设备空间**触发的（多设备排障必须能区分）；
+//   - `event`：稳定的事件名，便于日志检索与后续聚合（不依赖中文文案匹配）。
+func (r *Runner) logFallbackToServer(toolName, deviceID string) {
+	if strings.TrimSpace(toolName) == "" {
+		toolName = "<unknown>"
+	}
+	slog.Default().Debug("服务端专属工具在设备空间中回落服务端本地执行",
+		"event", "tool_fallback_to_server",
+		"tool_name", toolName,
+		"device_id", deviceID,
+	)
 }

@@ -1,0 +1,22 @@
+-- 0017 配对码携带目标工作空间：让「重新配对的设备」可以接管一个已释放归属的空间。
+--
+-- 背景（真实缺陷）：
+--   每次配对都生成**新的 device_id**（service/device_service.go Pair 内 newID()），而旧设备
+--   记录被吊销后 device_id 永不回收。因此「设备解绑 → 重新配对」后：
+--     · 旧空间仍指向旧（已吊销）device_id → 视图落进 DeviceRevoked 分支，绑不回来也删不掉；
+--     · 新设备被 ensureWorkspaceForDevice 自动新建的 ws-<新deviceID> 占用 → 也绑不回旧空间。
+--   净效果是用户在管理端被两头堵死，只能手工删两个空间再重建（历史会话/项目全散）。
+--
+-- 本迁移配合的两条改动：
+--   ① 设备解绑（Revoke / RevokeSelf）时把其空间的 device_id 置空 —— 「解绑即释放归属」；
+--   ② 签发配对码时可选指定一个「未绑定且形态匹配」的空间，随码下发，Pair 成功后改绑该空间。
+--
+-- 🚨 铁律（迁移规范）：
+--   1. 已发布的迁移文件**永不修改**，任何变更只能追加新的 NNNN_xxx.sql；
+--   2. 本文件由 applyMigrations 在**独立事务**内执行，SQL 内严禁出现 BEGIN/COMMIT；
+--   3. ALTER TABLE ... ADD COLUMN 不可重复执行，仅靠版本号保证只跑一次。
+--
+-- device_pair_codes.workspace_id：
+--   空串 = 不指定（保持历史行为：配对后自动新建空间），因此加列对既有数据零影响。
+--   非空 = 配对成功后把该工作空间的 device_id 改为新设备（复用其会话/项目/root_path）。
+ALTER TABLE device_pair_codes ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';

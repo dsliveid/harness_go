@@ -43,7 +43,7 @@ func TestDevicePairHappyPath(t *testing.T) {
 	svc, _ := newDeviceTestService(t)
 	ctx := context.Background()
 
-	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "办公机", model.DeviceKindDesktop)
+	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "办公机", model.DeviceKindDesktop, "")
 	if err != nil {
 		t.Fatalf("生成配对码失败: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestDevicePairCodeSingleUse(t *testing.T) {
 	svc, _ := newDeviceTestService(t)
 	ctx := context.Background()
 
-	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "", model.DeviceKindMobile)
+	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "", model.DeviceKindMobile, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestDevicePairExpiredTTL(t *testing.T) {
 
 	now := time.Now()
 	svc.SetPairClock(func() time.Time { return now })
-	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "", model.DeviceKindCLI)
+	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "", model.DeviceKindCLI, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestDeviceDisabled(t *testing.T) {
 	}
 	defer main.Close()
 	svc := NewDeviceService(DeviceServiceOptions{Main: main, Enabled: false})
-	if _, err := svc.IssuePairCode(context.Background(), "", "", ""); !isCode(err, apperr.CodeDeviceDisabled) {
+	if _, err := svc.IssuePairCode(context.Background(), "", "", "", ""); !isCode(err, apperr.CodeDeviceDisabled) {
 		t.Fatalf("关闭时应返回 device.disabled，得到 %v", err)
 	}
 	if _, err := svc.Pair(context.Background(), "x", PairRequest{Code: "000003"}); !isCode(err, apperr.CodeDeviceDisabled) {
@@ -227,7 +227,7 @@ func TestDeviceRevokeSelf(t *testing.T) {
 
 	// 配对两台设备（各自持有独立令牌）
 	pairOne := func(name string) *PairResult {
-		view, err := svc.IssuePairCode(ctx, testOwnerUserID, name, model.DeviceKindDesktop)
+		view, err := svc.IssuePairCode(ctx, testOwnerUserID, name, model.DeviceKindDesktop, "")
 		if err != nil {
 			t.Fatalf("签发配对码失败: %v", err)
 		}
@@ -326,7 +326,7 @@ func TestDeviceRevokeNotifiesHook(t *testing.T) {
 	svc, _ := newDeviceTestService(t)
 	ctx := context.Background()
 
-	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "待解绑设备", model.DeviceKindDesktop)
+	view, err := svc.IssuePairCode(ctx, testOwnerUserID, "待解绑设备", model.DeviceKindDesktop, "")
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
@@ -348,7 +348,7 @@ func TestDeviceRevokeNotifiesHook(t *testing.T) {
 	// 未装配钩子时不得 panic（设备域关闭 / 单测环境）
 	svc2, _ := newDeviceTestService(t)
 	svc2.SetRevokedHook(nil)
-	view2, err := svc2.IssuePairCode(ctx, testOwnerUserID, "无钩子设备", model.DeviceKindDesktop)
+	view2, err := svc2.IssuePairCode(ctx, testOwnerUserID, "无钩子设备", model.DeviceKindDesktop, "")
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}

@@ -168,6 +168,18 @@ type Message struct {
 	// Hidden 消息已随某次消息级回滚置灰（保留供审计；上下文组装排除；阶段 G）。
 	Hidden    bool  `json:"hidden,omitempty"`
 	CreatedAt int64 `json:"created_at"`
+
+	// ToolStatus **不落库**，仅在 API 读取时由 tool_events.status 关联填充（role=tool 时）。
+	//
+	// 存在意义（2026-12「执行失败却显示成功」缺陷的根治）：
+	// 前端历史回放此前只能靠 tool 消息正文猜状态（判 `startsWith('工具执行失败')`），
+	// 而端侧失败回灌的是裸错误码（`timeout: 执行超时`），前缀恒不命中 → 失败被渲染成
+	// 绿色「成功」。事实源 `tool_events.status` 本来就有正确值（error/timeout/denied），
+	// 却从未下发到消息接口，前端只能猜。本字段把它直接带给前端，**状态判定不再依赖文案**。
+	//
+	// 取值同 model.ToolEventStatus：ok | error | timeout | denied | pending...
+	// 空值表示「该消息不是工具消息，或查不到对应事件」，前端此时应保持 pending 而非假装成功。
+	ToolStatus ToolEventStatus `json:"tool_status,omitempty"`
 }
 
 // Compaction 一次上下文压缩记录（会话库 session_compactions）。

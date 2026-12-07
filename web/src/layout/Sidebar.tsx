@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import {
   Plus, ChevronDown, ChevronRight, Pin, Folder,
   MoreHorizontal, MessageSquare, Sliders, Settings, Pencil,
-  Archive, Trash2, FolderKanban, CalendarClock, Blocks, SquarePen, Package
+  Archive, Trash2, FolderKanban, CalendarClock, Blocks, SquarePen, Package, ClipboardList
 } from 'lucide-react'
 import { useSessions, wsOfProject, wsOfSession } from '../stores/sessionStore'
 import { useUI } from '../stores/uiStore'
@@ -12,7 +12,7 @@ import { Button, cn } from '../components/ui'
 import { PromptModal, type PromptField } from '../components/PromptModal'
 import { ProjectModal } from '../features/projects/ProjectModal'
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher'
-import { hostStatus, hostOfWorkspace, canCreateProjectIn } from '../lib/workspaceHost'
+import { projectDirHost, canCreateProjectIn } from '../lib/workspaceHost'
 import { canCreateProject } from '../lib/mobileCapabilities'
 
 interface MenuItem {
@@ -54,10 +54,11 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 
   // 仅展示当前工作空间下的项目与会话（工作空间是项目/会话的归属边界）
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId)
-  // 目录列举宿主：由**当前工作空间**唯一决定（纯映射，不按在线情况自动挑）。
-  // L0 仅服务端宿主可列举；客户端宿主如实置灰并给出手填退路。
+  // 项目目录宿主：由**当前工作空间**严格派生（D3-C F3.1，唯一入口 projectDirHost）。
+  // 设备空间 → `device:<device_id>`，服务端空间 → `'server'`；不提供切换入口。
+  // 🚨 无 device_id 时 canBrowse=false 且不给 host（绝不回落 server、也不拼 device:ws-xxx）。
   const wsHostLabel = activeWs?.name ?? '服务端'
-  const wsHost = hostStatus(activeWs)
+  const dirHost = projectDirHost(activeWs)
   // 移动端工作空间只支持纯对话，不提供「新建项目」入口（2026-11 产品决策）。
   // 与壳能力声明（mobileCapabilities.createProject）取「与」：任一为 false 都不渲染。
   const allowNewProject = canCreateProject() && canCreateProjectIn(activeWs)
@@ -86,7 +87,20 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const closeMenu = () => setMenuFor(null)
 
   // ---------------- 菜单 / 弹窗构造 ----------------
+  // 复制服务会话 ID：与桌面端「复制会话 ID」对齐（排查问题时把 ID 给到服务端日志/制品）。
+  const copySessionId = (id: string) => {
+    navigator.clipboard?.writeText(id).then(
+      () => toast('success', `已复制服务会话 ID：${id}`),
+      () => toast('warn', `复制失败，服务会话 ID：${id}`),
+    )
+  }
+
   const sessionMenu = (s: { id: string; title: string; projectId?: string }): MenuItem[] => [
+    {
+      label: '复制服务会话 ID',
+      icon: <ClipboardList size={12} className="text-inkdim" />,
+      onClick: () => copySessionId(s.id),
+    },
     {
       label: '重命名',
       icon: <Pencil size={12} className="text-inkdim" />,
@@ -144,13 +158,14 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
     confirmText: '创建',
     fields: [
       { key: 'name', label: '项目名称', value: '', placeholder: '如 harness_go' },
-      { key: 'path', label: '工作区目录（可选）', value: '', placeholder: '点「浏览」选择，或直接粘贴路径', hint: wsHost.canList ? `将在此工作区（${wsHostLabel}）中定位目录` : wsHost.reason },
+      { key: 'path', label: '工作区目录（可选）', value: '', placeholder: '点「浏览」选择，或直接粘贴路径', hint: dirHost.canBrowse ? (dirHost.lockNote ?? `将在此工作区（${wsHostLabel}）中定位目录`) : dirHost.reason },
     ],
-    // 目录可视化选择：宿主由**当前工作空间**决定，切到哪个空间就只能选那个空间的目录
+    // 目录可视化选择：宿主由**当前工作空间**严格派生，切到哪个空间就只能选那个空间的目录，
+    // 且**不提供 host 切换入口**（DirectoryPicker 无切换 UI，host 仅由调用方传入）。
     browseFieldKey: 'path',
-    browseHost: wsHost.id,
+    browseHost: dirHost.host,
     browseHostLabel: wsHostLabel,
-    browseDisabledReason: wsHost.canList ? undefined : wsHost.reason,
+    browseDisabledReason: dirHost.canBrowse ? undefined : dirHost.reason,
     onSubmit: (v) => {
       // 🚨 必须等落库成功再提示成功（2026-11 实测缺陷）：
       // 旧写法 `createProject(...); setPrompt(null); toast('success', ...)` 在请求发出前

@@ -16,6 +16,7 @@ import (
 // 端点清单（与 api/openapi.yaml 设备段一一对应）：
 //
 //	POST   /api/v1/devices/pair-codes  生成 6 位配对码（TTL 120s，管理端）
+//	GET    /api/v1/devices/pair-codes?code=xxx  查询某码状态（pending/consumed/expired，管理端轮询）
 //	POST   /api/v1/devices/pair        端侧凭码配对换取 device_token（免登录，凭码即凭据）
 //	GET    /api/v1/devices             设备列表（默认只含未吊销；?include_revoked=true 含审计）
 //	DELETE /api/v1/devices/{did}       吊销设备（令牌立即失效 + 断连）
@@ -26,6 +27,11 @@ import (
 type createPairCodeReq struct {
 	Name string `json:"name"`
 	Kind string `json:"kind"`
+	// WorkspaceID 可选：配对成功后把该工作空间绑定给新设备。
+	//
+	// 为什么选择落在这里而不是端侧：配对由端侧发起、手里只有 6 位码，
+	// 没有空间列表也没有登录态；只有签发码的 Web 管理端才有完整上下文。
+	WorkspaceID string `json:"workspace_id"`
 }
 
 // createPairCode 生成配对码。
@@ -39,7 +45,8 @@ func (h *handlers) createPairCode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	view, err := h.d.Devices.IssuePairCode(r.Context(), UserID(r.Context()), req.Name, model.DeviceKind(req.Kind))
+	view, err := h.d.Devices.IssuePairCode(r.Context(), UserID(r.Context()), req.Name,
+		model.DeviceKind(req.Kind), req.WorkspaceID)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -47,10 +54,53 @@ func (h *handlers) createPairCode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, view)
 }
 
-// capabilityInput 端侧能力上报项（只接受 name/version，禁止客户端指定 device_id）。
+// pairCodeStatus 查询配对码当前状态（管理端轮询，用于即时反映「已被使用」）。
+//
+// 存在的理由：配对码的兑换是**原子消费**（Consume 单条 UPDATE 写 consumed_at），
+// 端侧一配对成功码就立即作废；而管理端此前只拿到签发时的 code/expires_at，
+// 只能本地倒计时 → 页面会一直显示「还有 Ns 失效」并允许复制，与真实状态脱节。
+//
+// 入参用 query `?code=` 而非路径段：`/devices/pair-codes/{code}` 会与
+// `GET /devices/{did}/plugins` 形成交叉重叠（互相不包含），ServeMux 会 panic。
+//
+// 契约：`200 {code, status, ttl_s, expires_at, consumed_at?}`。
+// 缺参 / 形状非法 / 不存在 / 不属于当前登录者 → 401 `device.pair_code_invalid`
+// （与兑换端点同码，防 6 位码空间的枚举探测）。
+func (h *handlers) pairCodeStatus(w http.ResponseWriter, r *http.Request) {
+	if h.d.Devices == nil {
+		writeError(w, r, apperr.New(apperr.CodeDeviceDisabled, "设备功能未配置"))
+		return
+	}
+	view, err := h.d.Devices.PairCodeStatus(r.Context(), UserID(r.Context()), r.URL.Query().Get("code"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// capabilityInput 端侧能力上报项。
+//
+// 🔴 安全语义不变：服务端**只取用** name/version（见 pairDevice 中的映射），
+// 客户端即使在报文里塞 device_id/updated_at，也一律丢弃，无法借此指定设备身份。
+//
+// ⚠️ 但**必须声明** device_id/updated_at 两个字段，绝不能省略：
+// decodeJSON 用了 `dec.DisallowUnknownFields()`，未声明的 JSON 字段会让整个请求
+// 直接判为「请求体格式错误」(invalid_argument / HTTP 400)，配对在第一步就被拒。
+// 而端侧（harness_desktop crates/hd-protocol）的 Capability 结构**本来就会序列化**
+// 出 `updated_at`（该字段刻意不带 skip_serializing_if，正是为了与 Go 的 model.Capability
+// 逐字节一致），`device_id` 在非空时也会出现 ⇒ 「只接受 name/version」的旧注释与
+// 真实客户端报文互相矛盾，表现为：码是对的、服务端也没关设备功能，却永远 400。
+//
+// 契约遵循的仍是本项目铁律「只能追加字段」：这里是放宽入参解析（多认两个已知字段），
+// 不放宽任何鉴权/取值逻辑，旧客户端（只发 name/version）行为逐字节不变。
 type capabilityInput struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
+	// DeviceID 容忍端侧上报，服务端**忽略**（设备身份由配对码与令牌决定）。
+	DeviceID string `json:"device_id"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	// UpdatedAt 容忍端侧上报，服务端**忽略**（时间戳由服务端自己落库）。
+	UpdatedAt int64 `json:"updated_at"`
 }
 
 type pairDeviceReq struct {

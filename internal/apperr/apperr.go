@@ -98,6 +98,17 @@ const (
 	CodeFSHostUnsupported Code = "fs.host_unsupported"
 	// CodeFSHostTimeout 端侧列举超时
 	CodeFSHostTimeout Code = "fs.host_timeout"
+	// CodeFSInvokeCancelled 工作区能力调用被主动中断（用户取消 / 设备离线自动中断）。
+	//
+	// 🚨 必须与 CodeFSHostTimeout 严格区分，二者语义相反：
+	//   - fs.host_timeout：设备**太慢**，稍后重试可能成功 → 前端给出「重试一次」；
+	//   - fs.invoke_cancelled：这次调用**已确定不做**（对话被取消、设备已离线，
+	//     或 R3 设备离线自动中断），重试必然再次失败 → **绝不能**给重试入口。
+	//
+	// 历史缺陷（2026-12 实测，勿回退）：WorkspaceProxy 的 `<-ctx.Done()` 分支曾把二者
+	// 都归到 CodeFSHostTimeout，于是设备掉线时 `todo` 报「fs.host_timeout: 请稍后重试」，
+	// 前端据此渲染重试按钮，诱导用户对着一个必然失败的请求反复点击。
+	CodeFSInvokeCancelled Code = "fs.invoke_cancelled"
 )
 
 // 设备与多端协同（阶段 C / 多端协同 HALO M5）
@@ -265,6 +276,9 @@ func StatusFor(code Code) int {
 		return http.StatusNotFound
 	case CodeConflict, CodeRunStateConflict, CodeApprovalAlreadyDecide,
 		CodeDeviceProtocolMismatch, CodeFSHostOffline, CodeFSHostUnsupported,
+		// 调用被中断（取消/设备离线自动中断）：属「当前状态不满足」而非「设备太慢」，
+		// 因此归 409 而**不是** 504 —— 504 会让前端按可重试处理（见 CodeFSInvokeCancelled 注释）。
+		CodeFSInvokeCancelled,
 		// 同一 task_id 在途：幂等冲突，调用方应换 ID 或等终态（409）。
 		CodeDeviceTaskInFlight,
 		// 设备离线拒发起对话：属「当前状态不满足」而非「没权限」，409 让前端提示用户恢复设备。

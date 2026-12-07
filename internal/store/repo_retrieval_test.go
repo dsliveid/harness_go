@@ -41,8 +41,8 @@ func TestRetrievalMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v != 16 {
-		t.Fatalf("主库 schema 版本期望 16，得到 %d", v)
+	if v != 17 {
+		t.Fatalf("主库 schema 版本期望 17，得到 %d", v)
 	}
 }
 

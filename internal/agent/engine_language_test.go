@@ -159,6 +159,30 @@ func TestReasoningAnchorReachesUserMessage(t *testing.T) {
 	}
 }
 
+// TestSessionIDReachesModelRequest 端到端验证：服务会话 ID 真的随每次模型请求发出。
+//
+// 为什么要锁这条：会话路由 ID 曾只在**适配器构造时**随机生成一次，而 provider 按
+// 厂商+模型缓存复用，于是同一厂商下所有会话共用一个路由键——据会话做缓存亲和的
+// 网关（opencode zen 等）就无法把不同会话分桶，前缀缓存被白白击穿。
+// 这里断言引擎把 RunRequest.SessionID 一路透传到 ChatRequest.SessionID。
+func TestSessionIDReachesModelRequest(t *testing.T) {
+	var captured llm.ChatRequest
+	provider := &capturingProvider{
+		rounds: [][]llm.Chunk{{{Delta: "好"}, {Usage: &llm.Usage{TotalTokens: 1}}}},
+		onReq:  func(r llm.ChatRequest) { captured = r },
+	}
+	eng, _, _, _ := newTestEngine(t, provider)
+
+	req := baseRunRequest()
+	req.SessionID = "sess-abc123"
+	if err := eng.Execute(context.Background(), req); err != nil {
+		t.Fatalf("Execute 失败: %v", err)
+	}
+	if captured.SessionID != "sess-abc123" {
+		t.Fatalf("会话 ID 必须透传到模型请求，得到 %q", captured.SessionID)
+	}
+}
+
 // capturingProvider 记录每次实际发给模型的请求（fakeProvider 只回放预设轮次，
 // 不暴露请求体，无法验证"模型到底看到了什么"）。
 type capturingProvider struct {

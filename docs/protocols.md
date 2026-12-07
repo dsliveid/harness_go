@@ -653,3 +653,206 @@ var Assets embed.FS
 | ⑥ 不变量 4 | 端侧结果 `source_trust=untrusted` 落库 | ✅ `dispatcher_test.go` + `engine_test.go` |
 | ⑦ 零跨库事务 | 设备四表在主库；会话库仅 `approvals` 审计列 | ✅ `repo_device_test.go`（含 v1→v2 增量升级） |
 | ⑧ 响应式贯穿项 | 360/768/1440 三档无横向溢出、Console 零报错 | ✅ `dev/run-responsive.ps1` → `RESPONSIVE_RESULT PASS` |
+
+---
+
+## 11. 端侧写入工具语义（write_file / edit_file，2026-12 落地）
+
+### 11.1 契约对齐
+
+两个工具在 `internal/plugins/fs/manifest.json` 均声明 `"executor": "any"`，端侧
+`crates/hd-core/src/executor/` 原生实现（**不发布制品、不走下载**）：
+
+| 工具 | 入参 | 端侧实现 |
+| --- | --- | --- |
+| `write_file` | `path`（必填）、`content`（必填，允许空串=清空） | `executor/fs_write.rs` |
+| `edit_file` | `path`、`old_string`、`new_string`（允许空串=删除）、`replace_all` | `executor/fs_edit.rs` |
+
+能力申报：两者都映射到 `workspace.write`（`pkg/toolapi/spec.go:97`），
+经 `hd-protocol/src/capability.rs::capability_for_tool` 与
+`hd-runner/src/capabilities.rs::EXPOSED_TOOLS` 两处显式登记。
+⚠️ 新增该能力会改变 `capabilities_hash`（**预期行为**）：服务端 `toolview.go`
+的已装清单缓存靠它失效，否则客户端空间里看不到这两个工具。
+
+### 11.2 端侧五条安全措施（缺一条即不可上线）
+
+| # | 措施 | 落点 |
+| --- | --- | --- |
+| ① | 写入专用路径闸门：末级可不存在，但**父目录须存在且在根内**；目标若存在必须是普通文件；拒 `..` / 相对路径 / 符号链接逃逸 / Windows 保留名 / ADS 冒号 | `security/guard.rs::Policy::check_path_for_write` |
+| ② | 体积上限 **4 MiB 拒绝而非截断**（截断写会静默毁数据） | `executor/fs_util.rs::WRITE_MAX_BYTES` |
+| ③ | 原子写：同目录 temp → fsync → rename，失败不留半截文件、不留临时文件 | `fs_util.rs::atomic_write` |
+| ④ | 写前快照基线（原字节 + meta），写入失败自动 restore | `snapshot/` |
+| ⑤ | CRLF→LF 归一，与服务端 `fs.go:250` 逐字一致 | `fs_util.rs::normalize_write_content` |
+
+> ⚠️ **为什么不能复用 `check_path`**：原闸门要求路径**已存在**（`canonicalize`
+> 失败即 NotFound），而 `write_file` 语义是「创建**或**覆盖」——直接复用会让
+> 每个新文件都被判「目录不存在」，功能直接不可用。
+
+### 11.3 快照目录结构（一期：只落盘 + 内部回滚，不暴露工具入口）
+
+```text
+<state_dir>/snapshots/write/<unix_nanos>-<seq>/
+    ├── meta.json      # id / tool / path / existed / size / sha256 / skipped / created_at
+    └── content.bin    # 原文件字节（原文件不存在时无此文件）
+```
+
+三条硬约束：
+1. **快照目录必须在工作区白名单根之外**，否则 Agent 自己的 `glob`/`grep` 会把快照当项目文件扫出来；
+2. **保留策略**：默认 100 条、单条上限 16 MiB；超限按最旧淘汰，超大小则 `skipped=true` 显式记录（**绝不假装备份成功**）；
+3. **一期不暴露 `fs.rollback` 工具**，`restore` 只在写入失败时内部调用；目录与 meta 结构已固定，二期加入口时无需迁移。
+
+### 11.4 risk 分档
+
+两者 risk 均为 `write`（`manifest.json:33,41`），审批由服务端 `internal/approval/gate.go`
+裁决：`confirm` 模式需人工确认，`full` 模式自动放行。**端侧不实现任何本地放行或审批缓存。**
+
+### 11.5 跨端一致性门禁
+
+`crates/hd-runner/tests/write_tools_cross_lang.rs`（6 条）**直接读服务端 manifest 原文**比对：
+工具名存在性、`executor=any` 守卫、`edit_file` 四个参数名、`write_file` 必填字段、
+`EXPOSED_TOOLS` 可见性、`workspace.write` 映射。
+最后两条专门拦「代码全绿但功能不可见」的假成功。
+
+---
+
+## 12. 工作区能力原语代理协议（workspace.invoke，2026-12 落地）
+
+### 12.1 定位
+
+服务端有一批工具的**逻辑依赖服务端状态**（检索索引、DB），但**落盘目标是用户项目里的
+`.harness/` 文件**（`record_memory` / `create_plan` / `todo` / `skill` / `decision` /
+`growth` / `sop` / `subagent` 共 22 个，见
+`docs/工具执行面与跨端能力分层决策.md` §6A）。
+
+本通道让这些逻辑留在服务端，把 `Workspace.ReadFile/WriteFile/List` 三个原语下沉端侧
+执行——**知识索引在服务端、文件内容在用户机器**。
+
+### 12.2 帧契约
+
+| 方向 | 帧类型 | 负载 |
+| --- | --- | --- |
+| 服→端 | `workspace.invoke` | `{op, path, data?}`（`data` 为 base64） |
+| 端→服 | `workspace.invoke.result` | `{ok, data?, entries?, size?, code?, error?}` |
+
+`op` 枚举：`read_file` / `write_file` / `list`。
+信封 `id` 必须**逐字回显**请求的 `id`（端侧改写会导致服务端配对失败）。
+
+**关键：这不是任务帧**（`MessageType::is_task_frame` 必须返回 false）。理由与 `fs.list` 同源：
+- 它是工具**内部**实现细节，一次 `record_memory` 可能触发多次原语调用；
+- 走任务族会让一次工具调用产生多条 `tool_event` 审计记录；
+- 权限已在工具级判定，原语级不应重复套用；
+- 前端不该看到内部原语调用的进度块。
+
+### 12.3 服务端侧
+
+`internal/device/workspace_proxy.go`：
+
+| 项 | 值 | 理由 |
+| --- | --- | --- |
+| 超时 | 10s | 比 `fs.list`(3s) 宽松：涉及磁盘 IO 与 fsync；但必须有上限 |
+| 在途上限 | 128 | 防端侧失联时 pending map 无限增长 |
+| 无等待者应答 | **静默丢弃** | 超时后的迟到应答是常态，不得刷日志 |
+| 设备离线 | `fs.host_offline` **显式失败** | **绝不回落服务端本地执行** |
+
+`internal/device/proxy_adapter.go` 把 `WorkspaceProxy` 适配成
+`hostimpl.CapabilityProxy` 窄接口（device 包单向依赖 tools/hostimpl，
+**工具内核不 import 设备域**）。
+
+### 12.4 Host 接线（ctx 载体，不改接口）
+
+`internal/tools/hostimpl/proxy_ctx.go` 提供 `WithCapabilityProxy` / `CapabilityProxyFrom`，
+范式与既有 `WithWorkspaceRoot` 一致；`workspace.ReadFile/WriteFile/List` 入口先查 ctx：
+
+```go
+if proxy, ok := CapabilityProxyFrom(ctx); ok { return proxy.ReadFile(ctx, rel) }
+// …未注入时走本地实现
+```
+
+三条铁律：
+1. **未注入 = 行为逐字不变**（19 个插件零改动、既有测试全绿）；
+2. **注入了就绝不回落本地**（回落 = 文件静默写进服务器硬盘，是 §5.3 缺口二的复发）；
+3. **沙箱判定不外包**：服务端只传相对路径，端侧必须自己过 `check_path` / `check_path_for_write`。
+
+### 12.5 端侧侧
+
+`crates/hd-runner/src/workspace_invoke.rs`：
+
+| op | 路径闸门 | 结果 |
+| --- | --- | --- |
+| `read_file` | `Policy::check_path`（要求存在） | base64 内容 |
+| `write_file` | `Policy::check_path_for_write`（末级可不存在） | 原子落盘 + size |
+| `list` | `Policy::check_path` | 条目名列表 |
+
+失败也回帧（错误码 `path_denied` / `path_not_found` / `bad_args` / `io` / `unsupported`）——
+静默会让服务端干等 10 秒超时，正是 `fs.list` 历史上踩过的坑。
+
+### 12.6 执行面归属判定（易混淆点）
+
+`session.WorkspaceID`（执行面归属，决定读写落到**哪台机器**）与
+`session.ProjectDir`（项目目录，决定在**哪个目录**执行）是两件正交的事
+（`internal/model/model.go:106-127`）。能力代理只看前者：
+
+| 情形 | 解析结果 | 走哪 |
+| --- | --- | --- |
+| 会话未绑定工作空间（纯对话） | `""` | 服务端本地（正确执行面） |
+| 工作空间 = `ws-server`（内置服务端空间） | `""` | 服务端本地（正确执行面） |
+| 工作空间绑定了 device:X | `"X"` | 端侧 X |
+| 主库读取失败 / 悬空外键 | **error** | **显式失败**，不回落本地 |
+
+### 12.7 门禁
+
+三条核心断言（缺一不可）：
+1. `TestWorkspaceWithProxyWriteDoesNotTouchLocalDisk`——注入代理后服务端磁盘**不产生文件**；
+2. `TestWorkspaceProxyDeviceOfflineFailsExplicitly`——设备离线显式失败，不静默成功；
+3. `TestCapabilityProxyFailsClosedOnResolveError`——解析不出执行端就报错，**不回退本地**。
+
+⚠️ **仍未覆盖**：真实设备联调（需同时启动 hd-runner 与服务端）。「文件确实落在桌面端机器」
+**只能靠实机验证**，不可由单测替代。
+
+---
+
+## 13. 服务端回落语义（D1 决策，2026-12 落地）
+
+### 13.1 规则
+
+设备空间（会话绑定 `device:X`）里调用 `executor=server` 的工具时：
+
+| 条件 | 行为 |
+| --- | --- |
+| `requires` 不含 `process`（纯服务端状态类） | ✅ **回落服务端本地执行**（`runLocal`） |
+| `requires` 含 `process`（需端侧独占资源） | ❌ 显式失败，可读文案说明「需要设备本地资源」 |
+| `executor ∈ {device, any}` 且端侧未安装 | ❌ 不变：`ErrToolNotInstalled`（不可重试、禁止降级） |
+
+判据实现：`internal/tools/server_fallback.go::canFallbackToServer`。
+
+### 13.2 为什么这样安全
+
+回落只决定「工具逻辑在哪跑」；**文件落在哪台机器由 §12 的能力代理决定**：
+
+```
+create_plan（设备空间，executor=server）
+  → 回落服务端本地执行（本节的规则）
+    → host.Workspace().WriteFile(".harness/plan.json")
+      → ctx 带 CapabilityProxy（§12）→ 真实写到用户机器 ✅
+```
+
+两条护栏（均有测试）：
+1. `requires` 含 `process` 的工具不得回落（`TestFallbackDeniesWhenRequiresProcess`）；
+2. 回落路径**绝不**调用 dispatcher，绝不改派其他在线设备。
+
+### 13.3 视图标注
+
+设备空间里这类工具的描述追加 **「（在服务端执行，无需在本机安装）」**
+（`internal/service/toolview.go::serverOnlyNote`）。
+
+旧文案「（仅服务端执行）」在 D1 之后会误导模型以为「调了会失败」而不敢使用。
+新文案同时说明执行位置与可用性。**该标注只加在视图副本上，绝不改全局 registry。**
+
+### 13.4 ⚠️ 新增 `executor: server` 工具的审查点
+
+若新工具使用 `host.Workspace().Root()` / `.Resolve()` **绕过能力代理**直接操作
+绝对路径，那么在设备空间回落时会在**服务端磁盘**读写。
+
+**正确写法**：只用 `ReadFile` / `WriteFile` / `List`（这三个走代理）。
+该约束无法运行期可靠检测，写在 `server_fallback.go` 文件头与本文档，由评审拦截。
+

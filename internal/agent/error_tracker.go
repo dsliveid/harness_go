@@ -178,6 +178,26 @@ func isToolFailure(m *model.Message) bool {
 		"审批状态迁移失败:",
 		"审批后状态回迁失败:",
 		"denied:",
+		// 端侧错误码前缀（2026-12 补齐）。
+		//
+		// 为什么必须有：端侧执行完但 status != ok 时，引擎曾把**裸错误码**直接回灌
+		// （`timeout: 执行超时`、`fs.path_denied: ...`），前缀表全部 miss → 失败计数
+		// 被清零、自纠提示与重复调用闸门对端侧失败**完全失效**（实测事故：glob 因盘符
+		// 根全树遍历连续两次 20s 超时，模型毫无外部信号阻止它第三次重试）。
+		// 引擎侧现已统一补「工具执行失败: 」前缀（engine.go execTool），但历史数据与
+		// 未来新增的裸错误码路径仍需兜底，故两层同时保留。
+		"fs.path_denied:",
+		"fs.path_not_found:",
+		"fs.host_offline:",
+		"fs.host_timeout:",
+		"fs.host_unsupported:",
+		"timeout:",
+		"device_tool_not_installed",
+		"device_unavailable",
+		"device_offline",
+		"device_timeout",
+		"device_send_failed",
+		"device_bad_result",
 	} {
 		if strings.HasPrefix(m.Content, p) {
 			return true

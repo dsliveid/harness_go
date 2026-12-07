@@ -306,9 +306,8 @@ func (s *WorkspaceService) view(ctx context.Context, w model.Workspace) Workspac
 	if w.ID == store.BuiltinWorkspaceServerID {
 		v.Online = true
 		if w.Kind == model.WorkspaceKindMobile {
-			// 移动端工作空间：仅纯对话（2026-11 产品决策收紧 → 零工具）。
-			v.ToolPolicy = string(agent.ToolPolicyNone)
-			v.PolicyReason = policyReasonMobile
+			// 移动端工作空间：按端侧真实申报的工具清单裁决（与 RunService 同源）。
+			v.ToolPolicy, v.PolicyReason = policyStringsOf(ctx, s.main, w.DeviceID)
 		}
 		return v
 	}
@@ -351,15 +350,18 @@ func (s *WorkspaceService) view(ctx context.Context, w model.Workspace) Workspac
 	v.DeviceStatus = string(dev.Status)
 	v.LastSeenAt = dev.LastSeenAt
 
-	// 移动端工作空间：仅纯对话（2026-11 产品决策收紧 → 零工具）。
+	// 移动端工作空间：按端侧真实申报的工具清单裁决（与 RunService 同源，见 mobile_tool_policy.go）。
 	//
-	// 🚨 必须放在「设备离线」判断**之前**：移动端本来就不提供工具，与设备是否
-	// 在线毫无关系。若放在后面，用户会看到「设备不在线，恢复在线后自动可用」，
-	// 于是等着设备上线 —— 但设备上线后依然零工具，属于无解的误导。
+	// 🚨 仍必须放在「设备离线」判断**之前**：未申报工具的移动端与在线状态无关，
+	// 若放在后面会显示「设备不在线，恢复在线后自动可用」，用户白等（历史坑，勿回退）。
+	// 申报了工具的移动端则落入下面统一的离线判定，离线时 CanChat=false 的裁决同样适用。
 	if w.Kind == model.WorkspaceKindMobile {
-		v.ToolPolicy = string(agent.ToolPolicyNone)
-		v.PolicyReason = policyReasonMobile
-		return v
+		if p, reason := mobileToolPolicyOf(ctx, s.main, deviceID); p == agent.ToolPolicyNone {
+			v.ToolPolicy = string(p)
+			v.PolicyReason = reason
+			return v
+		}
+		v.ToolPolicy = string(agent.ToolPolicyReadonly)
 	}
 
 	// 设备存在且未解绑，但当前不在线 → 零工具 + 禁止发起对话（D3：绝不降级服务端本地执行）。

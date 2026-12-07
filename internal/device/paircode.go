@@ -139,6 +139,30 @@ func (p *PairCodeIssuer) Redeem(ctx context.Context, code string) (*model.Device
 	return pc, nil
 }
 
+// Status 读取配对码当前明细（**只读**，不做消费判定）。
+//
+// 为什么需要它：码一旦被兑换就瞬时失效（Consume 原子写 consumed_at），
+// 但管理端只持有签发时拿到的 code/expires_at，无法得知"码已被用掉"，
+// 于是 UI 会一直显示「还有 Ns 失效」并允许复制 —— 这正是"服务端没显示失效状态"的根因。
+//
+// 判定职责划分（铁律）：
+//   - 本方法只做**形状校验**（非法形状直接 ErrPairCodeInvalid，避免拿码空间做探测）；
+//   - 不存在由 store 回 ErrNotFound 原样上抛（本包不 import store，无法也不必翻译）；
+//   - pending / consumed / expired 三态推导与归属校验全部在 service 层完成。
+func (p *PairCodeIssuer) Status(ctx context.Context, code string) (*model.DevicePairCode, error) {
+	code = strings.TrimSpace(code)
+	if !ValidPairCode(code) {
+		return nil, ErrPairCodeInvalid
+	}
+	return p.store.Get(ctx, code)
+}
+
+// Now 返回签发器当前时钟（Unix 毫秒）。
+//
+// 暴露它的唯一目的是让上层的状态推导与配对码 TTL 判定共用**同一时间源**：
+// 测试通过 SetClock 注入时间后，service 的 pending/expired 判定才不会与 issuer 漂移。
+func (p *PairCodeIssuer) Now() int64 { return p.now().UnixMilli() }
+
 // Purge 清理已过期配对码（可由维护任务周期调用）。
 func (p *PairCodeIssuer) Purge(ctx context.Context) (int64, error) {
 	return p.store.PurgeExpired(ctx, p.now().UnixMilli())

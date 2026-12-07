@@ -47,7 +47,7 @@ func buildCompactor(
 		Sessions: sessions,
 		// 摘要器按 modelRef 解析：不同会话可能用不同模型与密钥。
 		// 解析失败时返回 nil，适配器会安全退回"不压缩"。
-		SummarizerFor: func(ctx context.Context, modelRef string) compact.Summarizer {
+		SummarizerFor: func(ctx context.Context, sessionID, modelRef string) compact.Summarizer {
 			if modelRef == "" {
 				return nil
 			}
@@ -55,7 +55,8 @@ func buildCompactor(
 			if err != nil || provider == nil {
 				return nil
 			}
-			return &service.LLMSummarizer{Provider: provider, Model: modelName}
+			// 会话 ID 透传给摘要请求：与正文轮同桶，网关缓存亲和才不会被打断。
+			return &service.LLMSummarizer{Provider: provider, Model: modelName, SessionID: sessionID}
 		},
 	}
 }

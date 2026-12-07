@@ -296,6 +296,9 @@ export function StateBadge({ state }: { state: string }) {
     running: { tone: 'blue', text: '运行中' },
     pending: { tone: 'gray', text: '等待' },
     error: { tone: 'red', text: '失败' },
+    // 超时独立于「失败」：处理动作不同 —— 超时应重试或缩小范围，
+    // 失败应读错误流改参数。二者合并会让用户误判该不该重试。
+    timeout: { tone: 'yellow', text: '超时' },
     denied: { tone: 'yellow', text: '已拒绝' },
     enabled: { tone: 'green', text: '已启用' },
     disabled: { tone: 'gray', text: '已禁用' },

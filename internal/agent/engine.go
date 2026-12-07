@@ -515,6 +515,7 @@ func (e *Engine) loop(ctx context.Context, sdb SessionDB, req RunRequest, usage 
 
 		res := e.deps.Builder.Build(prompt.Input{
 			Model:          req.ModelRef,
+			SessionID:      req.SessionID,
 			SystemBase:     req.SystemBase,
 			SOP:            req.SOP,
 			ProjectSummary: req.ProjectSummary,
@@ -571,6 +572,7 @@ func (e *Engine) loop(ctx context.Context, sdb SessionDB, req RunRequest, usage 
 				history = newHistory
 				res = e.deps.Builder.Build(prompt.Input{
 					Model:          req.ModelRef,
+					SessionID:      req.SessionID,
 					SystemBase:     req.SystemBase,
 					SOP:            req.SOP,
 					ProjectSummary: req.ProjectSummary,
@@ -1118,6 +1120,10 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 	msg *model.Message, cancelled bool,
 ) {
 	eventID := newID()
+	// 与 tool_events.message_id 共享的 tool 消息 ID（见 toolMessageWithID 注释）。
+	// 此处预分配，使「工具事件」与其「回灌消息」从落库第一刻起就精确关联，
+	// 前端历史回放才能凭 message_id 把 tool_events.status 挂回工具卡片。
+	msgID := newID()
 	// 风险级由工具契约提供（Catalog 未注入时按 write 保守处理）；
 	// RiskOverride 可按参数升级（高危命令特征检测 → danger，full 模式仍逐次审批）
 	risk := model.RiskWrite
@@ -1132,6 +1138,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 	ev := &model.ToolEvent{
 		ID:          eventID,
 		RunID:       req.RunID,
+		MessageID:   msgID,
 		ToolName:    tc.Name,
 		Namespace:   "builtin",
 		ArgsJSON:    normalizeArgs(tc.Arguments),
@@ -1146,7 +1153,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 	startedAt := e.deps.Now()
 	ev.StartedAt = &startedAt
 	if err := sdb.InsertToolEvent(dbctx(ctx), ev); err != nil {
-		return toolMessage(tc, "工具事件落库失败: "+err.Error()), false
+		return toolMessageWithID(msgID, tc, "工具事件落库失败: "+err.Error()), false
 	}
 	e.publish(req.RunID, events.TypeToolStarted, map[string]any{
 		"tool_event_id": eventID,
@@ -1187,7 +1194,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 			"result":        reason,
 			"duration_ms":   e.toolDurationMs(startedAt),
 		})
-		return toolMessage(tc, reason), false
+		return toolMessageWithID(msgID, tc, reason), false
 	}
 
 	// 审批规则：Deps.Rules 非 nil 时由它统一提供「会话级 + 项目级」合并集，
@@ -1219,7 +1226,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 	if verdict.NeedApproval {
 		if _, err := e.deps.Gate.RegisterWithDevice(eventID, requester, required); err != nil {
 			_ = sdb.FinishToolEvent(dbctx(ctx), eventID, model.ToolError, "", "", err.Error(), localExec)
-			return toolMessage(tc, "审批登记失败: "+err.Error()), false
+			return toolMessageWithID(msgID, tc, "审批登记失败: "+err.Error()), false
 		}
 		// 状态机闭环（单一真相铁律）：审批等待**必须**落到 runs.status=waiting_approval。
 		//
@@ -1231,7 +1238,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 		// 迁移失败**必须硬失败**（绝不能静默降级回旧行为）：否则又回到「看得见审批、点不动」的死链。
 		if err := e.transition(ctx, sdb, req.RunID, model.RunWaitingApproval, "", "", ""); err != nil {
 			_ = sdb.FinishToolEvent(dbctx(ctx), eventID, model.ToolError, "", "", err.Error(), localExec)
-			return toolMessage(tc, "审批状态迁移失败: "+err.Error()), false
+			return toolMessageWithID(msgID, tc, "审批状态迁移失败: "+err.Error()), false
 		}
 		e.publishStatus(req.RunID, req.SessionID, model.RunWaitingApproval, "", "", "", nil)
 		e.publish(req.RunID, events.TypeApprovalRequest, map[string]any{
@@ -1260,7 +1267,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 		if ctx.Err() == nil {
 			if err := e.transition(ctx, sdb, req.RunID, model.RunRunning, "", "", ""); err != nil {
 				_ = sdb.FinishToolEvent(dbctx(ctx), eventID, model.ToolError, "", "", err.Error(), localExec)
-				return toolMessage(tc, "审批后状态回迁失败: "+err.Error()), false
+				return toolMessageWithID(msgID, tc, "审批后状态回迁失败: "+err.Error()), false
 			}
 			e.publishStatus(req.RunID, req.SessionID, model.RunRunning, "", "", "", nil)
 		}
@@ -1273,7 +1280,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 		})
 		if ctx.Err() != nil {
 			_ = sdb.FinishToolEvent(dbctx(ctx), eventID, model.ToolDenied, "", "", "Run 已取消", localExec)
-			return toolMessage(tc, "denied: Run 已取消"), true
+			return toolMessageWithID(msgID, tc, "denied: Run 已取消"), true
 		}
 	}
 
@@ -1286,7 +1293,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 			"error":         reason,
 			"duration_ms":   e.toolDurationMs(startedAt),
 		})
-		return toolMessage(tc, "denied: "+reason), false
+		return toolMessageWithID(msgID, tc, "denied: "+reason), false
 	}
 	if decision == approval.AllowSession {
 		_ = sdb.AddApprovalRule(ctx, tc.Name, "")
@@ -1302,7 +1309,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 			"error":         msg,
 			"duration_ms":   e.toolDurationMs(startedAt),
 		})
-		return toolMessage(tc, msg), false
+		return toolMessageWithID(msgID, tc, msg), false
 	}
 
 	// 超时口径对齐（2026-11 事故）：外层闸门绝不能短于工具自己请求的超时。
@@ -1333,7 +1340,7 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 			"error":         errText,
 			"duration_ms":   e.toolDurationMs(startedAt),
 		})
-		return toolMessage(tc, "工具执行失败: "+errText), false
+		return toolMessageWithID(msgID, tc, "工具执行失败: "+errText), false
 	}
 
 	// 执行面归属以**实际执行结果**为准（C-5 多端协同 HALO）：
@@ -1366,11 +1373,25 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 		"device_id":    execInfo.DeviceID,
 		"source_trust": string(execInfo.SourceTrust),
 	})
+	// 回灌给模型的正文。
+	//
+	// 🚨 必须按终态加失败前缀（2026-12「失败却显示成功」缺陷的另一半根因）：
+	// 端侧执行完但 status != ok（超时 / 路径越界 / 拒绝）时，result.ResultJSON 通常为空
+	// 而 result.Error 是**裸错误码**（`timeout: 执行超时`、`fs.path_denied: ...`）。
+	// 旧实现直接回灌裸错误码，导致三处按前缀判失败的地方全部 miss：
+	//   ① internal/agent/error_tracker.go 的 isToolFailure → 失败计数不涨，
+	//      自纠提示与重复调用闸门对端侧失败永久失效；
+	//   ② 前端历史回放的文案前缀兜底（老数据无 tool_status 时）判不出失败；
+	//   ③ 模型读到的正文与其他失败分支（形如「工具执行失败: xxx」）不一致。
+	// 因此这里按 status 统一加前缀，但**保留原始错误码全文**，不丢信息。
 	payload := result.ResultJSON
 	if payload == "" {
 		payload = result.Error
 	}
-	return toolMessage(tc, payload), false
+	if result.Status != model.ToolOK && payload != "" && !strings.HasPrefix(payload, "工具执行失败:") {
+		payload = "工具执行失败: " + payload
+	}
+	return toolMessageWithID(msgID, tc, payload), false
 }
 
 // tryCompact 尝试执行一次上下文压缩。
@@ -1825,8 +1846,18 @@ const toolTimeoutGrace = 10 * time.Second
 
 // toolMessage 构造回灌给模型的 tool 消息。
 func toolMessage(tc llm.ToolCall, content string) *model.Message {
+	return toolMessageWithID(newID(), tc, content)
+}
+
+// toolMessageWithID 用**预先分配**的消息 ID 构造 tool 消息。
+//
+// 为什么要能指定 ID：execTool 在工具执行**之前**就要把 tool_events 落库（pending），
+// 此刻消息还没生成；而 tool_events.message_id 是「工具事件 → 它对应的那条 tool 消息」
+// 的唯一精确关联键（前端历史回放靠它把 tool_events.status 挂回工具卡片）。
+// 因此在 execTool 入口先分配 ID，事件与消息共用，避免二次 UPDATE 回填。
+func toolMessageWithID(id string, tc llm.ToolCall, content string) *model.Message {
 	return &model.Message{
-		ID:         newID(),
+		ID:         id,
 		Role:       model.RoleTool,
 		Content:    content,
 		ToolCallID: tc.ID,

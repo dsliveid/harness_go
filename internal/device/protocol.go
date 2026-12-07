@@ -59,6 +59,19 @@ const (
 	MsgFsList MessageType = "fs.list"
 	// MsgFsListResult 端→服：目录列举结果（L1）。
 	MsgFsListResult MessageType = "fs.list.result"
+
+	// MsgWorkspaceInvoke 服→端：工作区能力原语调用（能力代理，2026-12）。
+	//
+	// 🚨 这是「工具逻辑留服务端、文件读写下沉端侧」的关键通道（见
+	// docs/工具执行面与跨端能力分层决策.md §6）。与 fs.list 同属**非任务帧**，
+	// 但复用同一套请求-应答机制（信封 ID 配对），因为二者的隔离理由完全相同：
+	//  - 它是**工具内部的实现细节**，不是一次工具调用 → 落 tool_event 会让
+	//    一次 record_memory 产生两条审计记录；
+	//  - 权限已在工具级判定过，原语级不应重复套用；
+	//  - 前端不该看到「内部原语调用」的进度块。
+	MsgWorkspaceInvoke MessageType = "workspace.invoke"
+	// MsgWorkspaceInvokeResult 端→服：能力原语调用结果（信封 ID 必须逐字回显）。
+	MsgWorkspaceInvokeResult MessageType = "workspace.invoke.result"
 )
 
 // 帧级错误码（信封 error.payload.code，与 apperr 的对外错误码区分：
@@ -281,7 +294,61 @@ type FsListResultPayload struct {
 	Code string `json:"code,omitempty"`
 }
 
-// TaskDispatchPayload 任务派发（C-4；形状在 A 阶段已冻结）。
+// 能力原语操作名（workspace.invoke 的 op 字段取值）。
+//
+// 一期只做三个：它们覆盖 ADR §6A 第 2 类 22 个工具的 99% 调用
+// （ReadFile / WriteFile / List 三个方法的实测调用点见该文档 §6A.4）。
+const (
+	// WorkspaceOpReadFile 读取文件，返回 base64 编码内容（二进制安全）。
+	WorkspaceOpReadFile = "read_file"
+	// WorkspaceOpWriteFile 写入文件（覆盖/创建），data 为 base64 编码内容。
+	WorkspaceOpWriteFile = "write_file"
+	// WorkspaceOpList 列举目录，只返回目录名（与 fs.list 语义一致）。
+	WorkspaceOpList = "list"
+)
+
+// WorkspaceInvokePayload 能力原语调用请求（服→端）。
+//
+// 路径语义：Path 是**相对于端侧工作区根**的路径（不是绝对路径）。
+// 端侧才持有真实根，沙箱判定因此不可外包——端侧收到后必须自己过
+// `Policy::check_path` / `check_path_for_write`。
+type WorkspaceInvokePayload struct {
+	// Op 操作名（见 WorkspaceOp* 常量）。
+	Op string `json:"op"`
+	// Path 相对工作区根的路径（禁止绝对路径与 `..`，端侧会再校验一次）。
+	Path string `json:"path,omitempty"`
+	// Data base64 编码的写入内容（仅 write_file 使用）。
+	//
+	// 用 base64 而非裸字符串：写入可能是二进制（如 save_image），
+	// JSON 字符串无法安全承载任意字节序列。
+	Data string `json:"data,omitempty"`
+}
+
+// WorkspaceInvokeResultPayload 能力原语调用结果（端→服）。
+//
+// 成功与失败用同一帧承载（对齐 FsListResultPayload 的 Error/Code 形态），
+// 调用方按 OK 或 Code 判定，避免为失败单独定义一种帧。
+type WorkspaceInvokeResultPayload struct {
+	// Data base64 编码的读取内容（仅 read_file 成功时给出）。
+	Data string `json:"data,omitempty"`
+	// Entries 目录项名称（仅 list 成功时给出，只含名字不含类型）。
+	Entries []string `json:"entries,omitempty"`
+	// Size 写入/读取的字节数（便于服务端做上限与审计校验）。
+	Size int64 `json:"size,omitempty"`
+	// OK 是否成功。false 时必须带 Code 与 Error。
+	OK bool `json:"ok"`
+	// Code 端侧错误码（path_denied / path_not_found / bad_args / io / timeout），
+	// 服务端据此映射 apperr，不得臆造。
+	Code string `json:"code,omitempty"`
+	// Error 可读错误文案（直接来自端侧 ExecError 的 Display）。
+	Error string `json:"error,omitempty"`
+}
+
+// TaskDispatchPayload 任务派发（C-4；A 阶段冻结的必选形状 + v2 增量可选字段）。
+//
+// v2 增量（2026-12，阶段 C）：新增可选 workspace_root。**不是**破坏性变更——
+// 端侧用 serde 反序列化，未知字段默认忽略；服务端用 omitempty，未取到根时该键
+// 根本不出现在 JSON 里，旧端侧（不认识此字段）与旧服务端（不发送）双向兼容。
 type TaskDispatchPayload struct {
 	TaskID      string          `json:"task_id"` // = tool_event_id，端侧据此做幂等
 	RunID       string          `json:"run_id"`
@@ -290,6 +357,19 @@ type TaskDispatchPayload struct {
 	Args        json.RawMessage `json:"args,omitempty"`
 	Deadline    int64           `json:"deadline"`          // 毫秒时间戳，超时端侧可放弃
 	Attempt     int             `json:"attempt,omitempty"` // 重派次数（>=1）
+	// WorkspaceRoot 会话工作区根：**端侧机器上的**绝对路径。
+	//
+	// 唯一用途：当模型未给 glob/grep 传 path 时，端侧以它作为**默认扫描基准**。
+	// 之所以必须下发：否则端侧无会话根可用，只能回落到初始整机盘符白名单，
+	// 对 "**/go.mod" 这类模式做全盘递归 → 必然 30s 超时（真实缺陷取证）。
+	//
+	// 🚨 这**绝不是**端侧白名单授权：
+	//   - 端侧仍用自己的 Policy 三闸（参数闸/解析闸/最终路径闸）判归属；
+	//   - 该路径若不在端侧 roots 内或无法 canonicalize，端侧**丢弃并告警**，
+	//     绝不因服务端说了这句话就扩大文件访问面。
+	//
+	// 为空（omitempty 不出现）表示「服务端没有可下发的会话根」，端侧行为与改造前一致。
+	WorkspaceRoot string `json:"workspace_root,omitempty"`
 }
 
 // TaskProgressPayload 执行进度（C-4；端侧只产事件，不落库）。

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"harness-go/internal/model"
 )
@@ -113,6 +114,68 @@ func (r *WorkspaceRepo) Update(ctx context.Context, id, name, deviceID, rootPath
 		return fmt.Errorf("store: 更新工作空间失败: %w", err)
 	}
 	return ensureAffected(res, "工作空间 "+id)
+}
+
+// ReleaseByDeviceID 解除某台设备名下所有工作空间的归属（device_id 置空）。
+//
+// 这是「设备解绑即自动释放归属」的落地点，返回被释放的空间数量。
+//
+// 🚨 语义边界（三条，改动前必须复核）：
+//   - 只清 device_id，**绝不删空间**：空间可能是会话/项目的执行面归属，删了即丢历史；
+//   - **不动 root_path**：宿主根目录是用户在端侧选过的资产，重新绑回来还要用；
+//   - **不迁移会话/项目**：它们仍合法指向本空间，迁到 ws-server 等于静默提权（违反 D8）。
+//
+// 之所以值得单独一个方法而不是复用 Update：Update 是「三字段整体覆盖」，调用方
+// 必须先读后写（两次往返），而释放是按 device_id 的条件批量写，天然幂等且不会
+// 因为并发配对读到过期快照把别人的 device_id 一起抹掉。
+func (r *WorkspaceRepo) ReleaseByDeviceID(ctx context.Context, deviceID string) (int64, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		// 空串 = 服务端内置空间的口径，绝不能当成「释放所有未绑定空间」。
+		return 0, nil
+	}
+	res, err := r.s.conn().ExecContext(ctx,
+		`UPDATE workspaces SET device_id='', updated_at=? WHERE device_id=?`,
+		NowMillis(), deviceID)
+	if err != nil {
+		return 0, fmt.Errorf("store: 解除工作空间设备归属失败: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: 读取影响行数失败: %w", err)
+	}
+	return n, nil
+}
+
+// AssignDeviceIfUnbound 把**尚未绑定**的工作空间指派给一台设备（配对认领）。
+//
+// 返回 claimed=false 表示该空间已被别的设备占用（或不存在/已被删），调用方应降级为
+// 「自动新建空间」而不是报错——配对是主链路，不能因为一个可选的空间选择而失败。
+//
+// 为什么用单条条件 UPDATE 而不是「先 Get 再 Update」：
+//   两个管理端同时签发配对码指向同一空间时，先查后改会让后到的那个把前者的归属覆盖掉。
+//   把 device_id='' 写进 WHERE 谓词后，抢占在数据库层原子裁决，与 PairCodeRepo.Consume
+//   的一次性消费是同一套思路。
+//
+// 🚨 本方法只负责「一对一占用」的原子性；**kind 形态匹配校验不在这里**，
+// 必须由调用方（DeviceService.Pair）先过 checkKindMatchesDevice —— 那是提权防线。
+func (r *WorkspaceRepo) AssignDeviceIfUnbound(ctx context.Context, workspaceID, deviceID string) (bool, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	deviceID = strings.TrimSpace(deviceID)
+	if workspaceID == "" || deviceID == "" {
+		return false, nil
+	}
+	res, err := r.s.conn().ExecContext(ctx,
+		`UPDATE workspaces SET device_id=?, updated_at=? WHERE id=? AND device_id=''`,
+		deviceID, NowMillis(), workspaceID)
+	if err != nil {
+		return false, fmt.Errorf("store: 认领工作空间归属失败: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: 读取影响行数失败: %w", err)
+	}
+	return n == 1, nil
 }
 
 // rejectIfBound 若空间仍绑定设备则返回 ErrWorkspaceBound。

@@ -4,9 +4,9 @@ import type { DataScope, DataScopeMode, PlanMode, Project } from '../../types'
 import { Button, Modal, Tabs, cn, inputCls } from '../../components/ui'
 import { MarkdownLite } from '../../components/MarkdownLite'
 import { DirectoryPicker } from '../../components/DirectoryPicker'
-import { hostStatus } from '../../lib/workspaceHost'
+import { projectDirHost, type ProjectDirHostPlan } from '../../lib/workspaceHost'
 import { DATA_MODE_META, DATA_SCOPES } from '../../lib/dataScopes'
-import { useSessions } from '../../stores/sessionStore'
+import { useSessions, wsOfProject } from '../../stores/sessionStore'
 import { useUI } from '../../stores/uiStore'
 
 type Tab = 'constraints' | 'policy' | 'links' | 'approvals' | 'data'
@@ -165,11 +165,26 @@ function LinksPane({
   const pathRef = useRef<HTMLInputElement | null>(null)
   const descRef = useRef<HTMLTextAreaElement | null>(null)
 
-  // 目录列举宿主由**当前工作空间**决定：切到哪个空间就只选那个空间的目录。
-  // L0 仅服务端宿主可列举，客户端宿主置灰并给出手填退路。
-  const { workspaces, activeWorkspaceId } = useSessions()
-  const wsHost = hostStatus(workspaces.find((w) => w.id === activeWorkspaceId))
-  const wsHostLabel = workspaces.find((w) => w.id === activeWorkspaceId)?.name ?? '服务端'
+  // 项目目录宿主由**该项目自身的执行面**派生（D3-C F3.1）：不能跟随侧栏当前选中的
+  // 工作空间——否则在空间 A 的项目里点「浏览」却列出空间 B 的目录，路径与执行面失真。
+  // 项目未绑定空间时 wsOfProject 落回内置服务端空间（与后端 workspace_id=='' 语义一致）。
+  const { workspaces } = useSessions()
+  const projectWsId = wsOfProject(project)
+  const projectWs = workspaces.find((w) => w.id === projectWsId)
+  // 🚨 项目声明了归属空间但列表里查不到（设备记录被删/快照未加载）时不能当服务端处理：
+  // 那会让用户在服务端选目录、实际写进别的执行面。这里显式降级为「不可浏览」。
+  // 唯一例外是内置服务端空间本身（ws-server / 空）：它不依赖设备信息，可安全按 server 处理。
+  const isBuiltinServerId = !projectWsId || projectWsId === 'ws-server'
+  const dirHost: ProjectDirHostPlan = projectWs
+    ? projectDirHost(projectWs)
+    : isBuiltinServerId
+      ? projectDirHost(null)
+      : {
+        host: undefined,
+        canBrowse: false,
+        reason: `该项目的归属工作空间（${projectWsId}）当前不可用，无法确定项目目录归属；请手动填写路径（不会被当成服务端目录）`,
+      }
+  const wsHostLabel = projectWs?.name ?? (isBuiltinServerId ? '服务端' : projectWsId)
 
   const startAdd = () => setForm({ path: '', description: '' })
 
@@ -234,8 +249,8 @@ function LinksPane({
                   size="sm"
                   variant="soft"
                   className="shrink-0"
-                  disabled={!wsHost.canList}
-                  title={wsHost.canList ? `在「${wsHostLabel}」中选择目录` : wsHost.reason}
+                  disabled={!dirHost.canBrowse || !dirHost.host}
+                  title={dirHost.canBrowse ? (dirHost.lockNote ?? `在「${wsHostLabel}」中选择目录`) : dirHost.reason}
                   onClick={() => setBrowseOpen(true)}
                 >
                   <FolderSearch size={13} />
@@ -243,7 +258,7 @@ function LinksPane({
                 </Button>
               </div>
               <div className="text-[11px] text-inkfaint mt-1">
-                {wsHost.canList ? `将从当前工作区（${wsHostLabel}）列举目录` : wsHost.reason}
+                {dirHost.canBrowse ? (dirHost.lockNote ?? `将从当前工作区（${wsHostLabel}）列举目录`) : dirHost.reason}
               </div>
             </label>
             <label className="block">
@@ -315,10 +330,10 @@ function LinksPane({
         )}
       </div>
 
-      {/* 目录选择器：宿主由当前工作空间决定，选中即回填路径 */}
+      {/* 目录选择器：host 由项目自身执行面严格派生（不可切换宿主），选中即回填路径 */}
       <DirectoryPicker
-        open={browseOpen}
-        host={wsHost.id}
+        open={browseOpen && !!dirHost.host}
+        host={dirHost.host ?? 'server'}
         hostLabel={wsHostLabel}
         initialPath={form?.path ?? ''}
         onClose={() => setBrowseOpen(false)}

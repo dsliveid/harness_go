@@ -31,10 +31,20 @@ export type FsErrorCode =
   | 'fs.host_offline'
   | 'fs.host_timeout'
   | 'fs.host_unsupported'
+  // 调用被主动中断（用户取消 / 设备离线自动中断）。与 fs.host_timeout **语义相反**：
+  // 前者是「已确定不做」，重试必然再次失败；后者是「设备太慢，可重试一次」。
+  // 服务端在 device/workspace_proxy.go 的 ctx.Done() 分支按 ctx.Err() 分档下发。
+  | 'fs.invoke_cancelled'
   | 'fs.path_denied'
   | 'fs.path_not_found'
 
-/** 该错误码是否值得用户再点一次「重试」（仅超时首次档） */
+/**
+ * 该错误码是否值得用户再点一次「重试」（**仅**超时首次档）。
+ *
+ * 🚨 白名单式判定，勿扩大（2026-12 实测缺陷）：`fs.invoke_cancelled` 表示对话已被
+ * 取消或设备已离线，重试同一请求必然再次失败——若把它加进来，UI 会渲染「重试一次」
+ * 按钮诱导用户对必然失败的请求反复点击。这与 `fs.host_unsupported` 同理。
+ */
 export function isRetryableFsError(code: string): boolean {
   return code === 'fs.host_timeout'
 }
@@ -175,6 +185,78 @@ export function hostStatus(ws: Workspace | undefined | null): HostStatus {
       ? '该客户端工作区暂不支持目录浏览，请手动填写路径'
       : '该工作区离线，无法列举其目录',
   }
+}
+
+/* ============ 项目目录场景的严格派生（D3-C F3.1，2026-12） ============ */
+
+/**
+ * 「工作空间未绑定可用设备」的唯一解释文案。
+ *
+ * 🚨 这里刻意**不给** host 值：宁可不列举，也绝不回落 `'server'`。
+ * 若在设备空间回落服务端本地列举，用户就会出现「在 A 机器选目录、文件写 B 机器」
+ * （docs/D1-D3-执行面归属与项目目录实施方案.md §4.2 F3.1）。
+ */
+export const PROJECT_DIR_UNBOUND_DEVICE_REASON =
+  '该工作空间未绑定可用设备（缺少 device_id），无法确定项目目录归属；请重新配对设备，或直接手动填写路径（不会被当成服务端目录）'
+
+/** `projectDirHost` 的派生结果 */
+export interface ProjectDirHostPlan {
+  /** 严格派生的宿主；不可浏览时为 undefined（**绝不回落 'server'**） */
+  host?: HostID
+  /** 是否允许打开目录选择器 */
+  canBrowse: boolean
+  /** canBrowse=false 时的原因，可直接展示给用户 */
+  reason?: string
+  /** canBrowse=true 时的锁定说明：解释「为什么不能把目录换到别处」 */
+  lockNote?: string
+}
+
+/**
+ * 严格取「设备宿主」：只用服务端权威值，**不用工作空间主键顶替设备 ID**。
+ * 两者都缺失时返回 undefined（由调用方 fail-closed），不编造宿主。
+ */
+function strictDeviceHost(ws: Workspace): HostID | undefined {
+  const declared = (ws.host ?? '').trim()
+  if (declared.startsWith('device:')) return declared as HostID
+  const deviceID = (ws.deviceId ?? '').trim()
+  if (deviceID) return `device:${deviceID}`
+  return undefined
+}
+
+/**
+ * 「创建/编辑项目与会话的项目目录」场景下的宿主派生（F3.1 唯一入口）。
+ *
+ * 与 `hostStatus` 的差别（为什么不能直接复用）：
+ *  1. `hostStatus` 在设备/工作空间信息缺失时会退回 `device:<工作空间主键>` **占位**，
+ *     让服务端如实报「设备不在线」——这对普通浏览是合理的，但对项目目录会误导
+ *     （真实原因是「未绑定设备」而不是「离线」）；
+ *  2. 因此这里对「既无 host 也无 device_id」**fail-closed**：不返回任何 host，
+ *     由 UI 置灰并给出确定原因，同时保留手填路径的退路。
+ *
+ * 铁律：本项目目录的宿主与执行面**强一致**，绝不提供切换入口（本函数只收 workspace，
+ * 不接受任何用户输入），因此调用方无从把设备空间的项目目录指到服务端磁盘。
+ */
+export function projectDirHost(ws: Workspace | undefined | null): ProjectDirHostPlan {
+  // ws 缺失（首屏未加载 / 内置空间未落库）→ 按服务端空间处理，与后端
+  // 「workspace_id == '' 等同内置 ws-server」的既有语义一致（D3-A 未改动该分支）。
+  if (!ws) {
+    return { host: 'server', canBrowse: true, lockNote: '目录锁定在服务端本地，不可切换到其他设备' }
+  }
+  if (ws.builtin || ws.kind === 'server') {
+    return { host: 'server', canBrowse: true, lockNote: '目录锁定在服务端本地，不可切换到其他设备' }
+  }
+  const host = strictDeviceHost(ws)
+  if (!host) {
+    // 🚨 绝不 `device:${ws.id}` 占位，也绝不回落 'server'。
+    return { host: undefined, canBrowse: false, reason: PROJECT_DIR_UNBOUND_DEVICE_REASON }
+  }
+  // 能否列举沿用 hostStatus 的分档（移动端不支持 / 设备已解绑 / 已删除 / 离线），
+  // 避免两处文案漂移；但 host 用上面的 strict 值，杜绝 id 顶替设备 id。
+  const st = hostStatus(ws)
+  const lockNote = `目录锁定在该工作空间的设备上（device:${host.slice('device:'.length)}），不可切换为服务端目录`
+  return st.canList
+    ? { host, canBrowse: true, lockNote }
+    : { host, canBrowse: false, reason: st.reason ?? '该工作空间暂不支持浏览目录，请手动填写路径' }
 }
 
 /**

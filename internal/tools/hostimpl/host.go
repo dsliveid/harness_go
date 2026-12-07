@@ -271,7 +271,13 @@ func (w *workspace) resolveIn(base, rel string) (string, error) {
 }
 
 // ReadFile 实现 toolapi.Workspace。
+//
+// 🔴 能力代理（2026-12）：ctx 带 CapabilityProxy 时转发到端侧执行
+// （见 proxy_ctx.go 的三条规则）。未注入时行为与本改造前**逐字一致**。
 func (w *workspace) ReadFile(ctx context.Context, rel string) ([]byte, error) {
+	if proxy, ok := CapabilityProxyFrom(ctx); ok {
+		return proxy.ReadFile(ctx, rel)
+	}
 	abs, err := w.ResolveFor(ctx, rel)
 	if err != nil {
 		return nil, err
@@ -280,7 +286,13 @@ func (w *workspace) ReadFile(ctx context.Context, rel string) ([]byte, error) {
 }
 
 // WriteFile 实现 toolapi.Workspace。
+//
+// 🔴 能力代理：ctx 带 CapabilityProxy 时转发到端侧执行。
+// 这是「知识索引留服务端、文件内容落用户机器」的关键一跳。
 func (w *workspace) WriteFile(ctx context.Context, rel string, data []byte, perm fs.FileMode) error {
+	if proxy, ok := CapabilityProxyFrom(ctx); ok {
+		return proxy.WriteFile(ctx, rel, data)
+	}
 	abs, err := w.ResolveFor(ctx, rel)
 	if err != nil {
 		return err
@@ -295,7 +307,26 @@ func (w *workspace) WriteFile(ctx context.Context, rel string, data []byte, perm
 }
 
 // List 实现 toolapi.Workspace。
+//
+// 🔴 能力代理：ctx 带 CapabilityProxy 时转发到端侧执行。
+// 代理只返回名字，本处补齐 toolapi.Entry 的其余字段（服务端无法得知
+// 端侧文件的真实大小/时间，故留零值而不是伪造——伪造会让模型误判）。
 func (w *workspace) List(ctx context.Context, rel string) ([]toolapi.Entry, error) {
+	if proxy, ok := CapabilityProxyFrom(ctx); ok {
+		names, err := proxy.List(ctx, rel)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]toolapi.Entry, 0, len(names))
+		for _, name := range names {
+			out = append(out, toolapi.Entry{
+				Path: filepath.ToSlash(filepath.Join(filepath.Clean(rel), name)),
+				// IsDir 保守置 false：远端原语只回名字。需要判断时上层用 Stat。
+				IsDir: false,
+			})
+		}
+		return out, nil
+	}
 	abs, err := w.ResolveFor(ctx, rel)
 	if err != nil {
 		return nil, err

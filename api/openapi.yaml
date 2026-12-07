@@ -1574,6 +1574,45 @@ paths:
           $ref: "#/components/responses/Unavailable"
   # ===== 阶段 C：设备与多端协同（HALO M5） =====
   /api/v1/devices/pair-codes:
+    get:
+      tags: [devices]
+      summary: 查询配对码当前状态（管理端轮询，即时反映「已被使用」）
+      description: |
+        配对码是**一次性原子消费**：端侧兑换成功的瞬间 `consumed_at` 落库，码立即作废。
+        管理端签发时只拿到 `code` / `expires_at` / `ttl_s`，若仅靠本地倒计时，
+        端侧已配对成功却仍显示「还有 Ns 失效」并允许复制。本端点让服务端把它唯一真源
+        的状态直接暴露出来，供控制台轮询。
+
+        `status` 三态互斥且穷尽（判定只在服务端）：
+        - `pending`：未兑换且未过期；
+        - `consumed`：已兑换（同时返回 `consumed_at`）；
+        - `expired`：未兑换但已过 TTL。
+
+        **入参用 query 而非路径段**：`/devices/pair-codes/{code}` 与既有的
+        `GET /devices/{did}/plugins` 交叉重叠，标准库 ServeMux 会判为冲突模式并 panic。
+        故与 `POST` 复用同一路径，靠方法区分。
+
+        **防枚举**：缺参 / 形状非法 / 不存在 / **不属于当前登录者**（含历史码 `user_id` 为空）
+        一律返回 401 `device.pair_code_invalid`，与 `/devices/pair` 同码。
+        本端点只读、无副作用，也不改变兑换侧的任何判定顺序。
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema: { type: string, description: 6 位数字配对码 }
+      responses:
+        "200":
+          description: 配对码当前状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PairCodeStatus" }
+        "401":
+          description: 码无效 / 不存在 / 不属于当前登录者（三者同码）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          $ref: "#/components/responses/DeviceUnavailable"
     post:
       tags: [devices]
       summary: 生成 6 位配对码（TTL 120s，一次性消费）
@@ -3335,6 +3374,17 @@ components:
         reasoning: { type: string }
         tool_calls: { type: array, items: { type: object, additionalProperties: true } }
         tool_call_id: { type: string }
+        tool_status:
+          type: string
+          description: |
+            工具事件终态（不落消息表，由服务端从 tool_events.status 关联填充，仅 role=tool 时有值）。
+
+            取值 ok | error | timeout | denied | cancelled | pending。**这是工具成败的唯一事实源**：
+            客户端不得再用 tool 消息正文的中文前缀推断成败 —— 端侧失败回灌的是裸错误码
+            （如 `timeout: 执行超时`），前缀判定会漏判，导致失败被渲染成「成功」（2026-12 实测缺陷）。
+            字段缺失表示查不到对应工具事件（message_id 关联落地前的历史会话），此时应保持 pending，
+            **绝不能默认成 ok**。
+          enum: [ok, error, timeout, denied, cancelled, pending]
         attachments: { type: array, items: { type: object, additionalProperties: true } }
         token_count: { type: integer }
         usage:
@@ -3623,6 +3673,23 @@ components:
         ttl_s: { type: integer, description: 有效期（秒），默认 120 }
         device_name: { type: string }
         device_kind: { $ref: "#/components/schemas/DeviceKind" }
+    PairCodeStatus:
+      type: object
+      required: [code, status, expires_at, ttl_s]
+      properties:
+        code: { type: string, description: 6 位数字配对码 }
+        status:
+          type: string
+          enum: [pending, consumed, expired]
+          description: |
+            pending=未兑换且未过期；consumed=已兑换（码立即作废）；expired=未兑换但已过 TTL。
+            判定只在服务端完成，客户端不得自行推断。
+        expires_at: { type: integer, format: int64, description: Unix 毫秒 }
+        ttl_s: { type: integer, description: 有效期（秒），默认 120 }
+        consumed_at:
+          type: integer
+          format: int64
+          description: 兑换时刻（Unix 毫秒），仅 status=consumed 时出现
     PairResult:
       type: object
       required: [device_id, device_token, ws_path, protocol_version]

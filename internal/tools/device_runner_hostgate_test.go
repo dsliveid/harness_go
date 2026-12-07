@@ -22,12 +22,24 @@ import (
 // 用户在桌面端工作空间里让 Agent 探查项目，工具读到的却是服务端进程 CWD
 // （harness-go.exe / data/session.db / 未展开的字面量 %SystemDrive%）。
 
-// ① 绑定设备 + 服务端专属工具：显式失败，且本地 Invoke 零调用。
+// ① 绑定设备 + 服务端专属工具（requires=process）：显式失败，且本地 Invoke 零调用。
 //
-// 这是本次线上故障的直接复现用例：修复前该场景会 return false → 本地执行成功。
+// 🚨 D1 决策（2026-12）**有意收窄**了本用例的范围，务必理解后再动：
+//
+//	改造前：任何 Executor=server 的工具绑定设备时都显式失败、本地零调用；
+//	改造后：纯服务端状态类（plan / todo / memory / browser…）**允许回落服务端
+//	        本地执行**（见 server_fallback.go 与 pinning_test.go 的
+//	        TestTryDeviceSkipsServerOnlyTool）——那不是「在错误的机器上执行」。
+//
+// 剩下的真正硬边界是：**需要端侧独占资源（requires=process）却声明为 server**
+// 的工具。它既不能回落本地（端侧才有子进程），也不能悄悄改派端侧（越权执行），
+// 因此在绑定设备时必须显式失败。本用例继续守住这一条。
 func TestHostGateServerOnlyToolOnBoundDeviceNeverRunsLocally(t *testing.T) {
 	dev := &fakeDevice{online: 1}
-	r, localCalls := newC5Runner(t, dev, deviceSpecOf("server-only", toolapi.ExecutorServer))
+	// requires=process：端侧独占资源，构成 D1 的拒绝条件。
+	serverSpec := deviceSpecOf("server-only", toolapi.ExecutorServer)
+	serverSpec.Requires = []string{"process"}
+	r, localCalls := newC5Runner(t, dev, serverSpec)
 
 	req := c5Req("server-only")
 	req.DeviceID = "dev-a"
@@ -51,8 +63,8 @@ func TestHostGateServerOnlyToolOnBoundDeviceNeverRunsLocally(t *testing.T) {
 	if res.SourceTrust != model.TrustUntrusted {
 		t.Fatalf("未真实执行的失败结果必须 untrusted，得到 %q", res.SourceTrust)
 	}
-	if !strings.Contains(res.Error, "dev-a") || !strings.Contains(res.Error, "未在服务端本地执行") {
-		t.Fatalf("文案须明确设备 X 不支持 + 未在服务端本地执行（避免模型反复重试）: %q", res.Error)
+	if !strings.Contains(res.Error, "dev-a") || !strings.Contains(res.Error, "本地资源") {
+		t.Fatalf("文案须明确设备 X 缺本地资源（避免模型反复重试）: %q", res.Error)
 	}
 }
 

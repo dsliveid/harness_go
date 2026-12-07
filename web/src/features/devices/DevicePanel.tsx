@@ -1,9 +1,23 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Check, Clock, Copy, Globe, KeyRound, Monitor, Server, Smartphone, Terminal, Trash2, Wifi, WifiOff } from 'lucide-react'
 import { useDevices } from '../../stores/deviceStore'
+import { useSessions } from '../../stores/sessionStore'
 import { useUI } from '../../stores/uiStore'
 import { Badge, Button, Empty, Modal, cn, inputCls } from '../../components/ui'
 import type { DeviceDTO, DeviceKind } from '../../lib/apiTypes'
+
+/** 配对码状态轮询间隔：码是瞬时失效的，3s 内足以让「已被使用」及时上屏。 */
+const PAIR_STATUS_POLL_MS = 3000
+
+/** 设备形态 → 工作空间类型（与后端 workspaceKindForDevice 逐字一致）。 */
+function kindForDevice(kind: string): string | null {
+  switch (kind) {
+    case 'desktop': return 'desktop'
+    case 'mobile': return 'mobile'
+    case 'browser': return 'browser'
+    default: return null // tablet / cli：无对应 WorkspaceKind，无法自动配空间
+  }
+}
 
 const KIND_META: Record<DeviceKind, { label: string; icon: ReactNode }> = {
   desktop: { label: '桌面端', icon: <Monitor size={13} className="text-emerald-400 shrink-0" /> },
@@ -24,6 +38,14 @@ function fmtAgo(t?: number) {
   return `${Math.floor(h / 24)} 天前`
 }
 
+/** 时钟文案（HH:MM:SS，用于展示配对码被使用的时刻） */
+function fmtClock(ts?: number) {
+  if (!ts) return ''
+  const d = new Date(ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
 function StatusBadge({ status }: { status: DeviceDTO['status'] }) {
   if (status === 'online') return <Badge tone="green">在线</Badge>
   if (status === 'revoked') return <Badge tone="red">已吊销</Badge>
@@ -32,12 +54,40 @@ function StatusBadge({ status }: { status: DeviceDTO['status'] }) {
 
 /** 配对码倒计时（TTL 默认 120s；服务端一次性消费，过期即失效） */
 function PairCodeCard() {
-  const { pairCode, createPairCode, clearPairCode, pairTTLSec, error } = useDevices()
+  const { pairCode, pairCodeStatus, createPairCode, refreshPairCodeStatus, clearPairCode, pairTTLSec, error } =
+    useDevices()
+  const { workspaces, loadWorkspaces } = useSessions()
   const { toast } = useUI()
   const [hintName, setHintName] = useState('')
   const [hintKind, setHintKind] = useState<DeviceKind | ''>('')
+  const [targetWsId, setTargetWsId] = useState('')
   const [busy, setBusy] = useState(false)
   const [now, setNow] = useState(Date.now())
+
+  // 工作空间列表用于「配对后绑定到哪」的下拉；设备面板可能还没加载过。
+  useEffect(() => { void loadWorkspaces() }, [loadWorkspaces])
+
+  /**
+   * 可选的目标工作空间 = **未绑定设备** + 形态匹配（选了形态才筛）。
+   *
+   * 只列未绑定的：已绑定的空间属于另一台在用的设备，抢占会把人家挤掉
+   * （服务端签发时也会 409 兜底，前端先筛只是不让用户白点）。
+   * 服务端内置空间 ws-server 天然 device_id 为空，但它 kind=server，
+   * 不可能匹配 desktop/mobile/browser，因此这里不需要额外特判。
+   */
+  const wsCandidates = useMemo(() => {
+    const wantKind = hintKind ? kindForDevice(hintKind) : null
+    return workspaces.filter((w) => {
+      if (w.deviceId) return false
+      if (!wantKind) return w.kind !== 'server'
+      return w.kind === wantKind
+    })
+  }, [workspaces, hintKind])
+
+  // 已选空间被筛掉（切换了设备形态）时自动清空，避免提交一个不合法的组合。
+  useEffect(() => {
+    if (targetWsId && !wsCandidates.some((w) => w.id === targetWsId)) setTargetWsId('')
+  }, [wsCandidates, targetWsId])
 
   useEffect(() => {
     if (!pairCode) return
@@ -45,12 +95,48 @@ function PairCodeCard() {
     return () => window.clearInterval(t)
   }, [pairCode])
 
-  const left = pairCode ? Math.max(0, Math.ceil((pairCode.expires_at - now) / 1000)) : 0
-  const expired = Boolean(pairCode) && left <= 0
+  /**
+   * 轮询服务端状态：兑换是**原子消费**，端侧配对成功的瞬间码就作废，
+   * 而签发响应只带 expires_at —— 只靠本地倒计时必然出现「端侧已接入、
+   * 控制台仍显示还有 Ns 可用」。故按固定节奏问服务端，一旦 consumed 立刻改文案。
+   *
+   * 三条纪律：
+   *   - 后台标签页不轮询（document.hidden），避免无意义请求；
+   *   - consumed / expired 是终态，直接停表；
+   *   - 查询失败静默降级到本地倒计时（store 内已兜住，不弹错）。
+   */
+  useEffect(() => {
+    const code = pairCode?.code
+    if (!code) return
+    const st = pairCodeStatus?.status
+    if (st === 'consumed' || st === 'expired') return
+    let cancelled = false
+    const tick = () => {
+      if (cancelled) return
+      if (typeof document !== 'undefined' && document.hidden) return
+      void refreshPairCodeStatus()
+    }
+    tick()
+    const t = window.setInterval(tick, PAIR_STATUS_POLL_MS)
+    return () => {
+      cancelled = true
+      window.clearInterval(t)
+    }
+  }, [pairCode?.code, pairCodeStatus?.status, refreshPairCodeStatus])
+
+  const expiresAt = pairCodeStatus?.expires_at ?? pairCode?.expires_at ?? 0
+  const left = pairCode ? Math.max(0, Math.ceil((expiresAt - now) / 1000)) : 0
+  const consumed = pairCodeStatus?.status === 'consumed'
+  const expired = !consumed && (pairCodeStatus?.status === 'expired' || (Boolean(pairCode) && left <= 0))
+  const dead = consumed || expired
 
   const onIssue = async () => {
     setBusy(true)
-    const code = await createPairCode({ name: hintName.trim() || undefined, kind: hintKind || undefined })
+    const code = await createPairCode({
+      name: hintName.trim() || undefined,
+      kind: hintKind || undefined,
+      workspaceId: targetWsId || undefined,
+    })
     setBusy(false)
     if (code) {
       setNow(Date.now())
@@ -78,9 +164,10 @@ function PairCodeCard() {
             <KeyRound size={13} className="text-accent shrink-0" />
             添加设备（一次性配对码）
           </div>
-          <div className="text-[12px] text-inkdim mt-1 leading-relaxed max-w-[560px]">
+          <div className="text-[12px] text-inkdim mt-1.5 leading-relaxed max-w-[560px]">
             在端侧（桌面端 / 移动端 / CLI）输入 6 位配对码即完成接入。配对码
             <span className="text-ink"> {pairTTLSec}s </span>内有效、只能用一次；服务端只保存设备令牌的摘要，明文仅在配对响应中出现一次。
+            若在下方选择了「工作空间」，配对成功后该设备将直接接管这个空间（原会话与项目全部保留），而不是新建一个空空间。
           </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -107,21 +194,48 @@ function PairCodeCard() {
             <option key={k} value={k}>{KIND_META[k].label}</option>
           ))}
         </select>
+        {/* 配对后绑定到哪个工作空间：解决「设备解绑后重新配对丢失原空间」。
+            不选则沿用历史行为（配对成功后自动新建一个空间）。 */}
+        <select
+          className={cn(inputCls, 'sm:max-w-[200px]')}
+          value={targetWsId}
+          onChange={(e) => setTargetWsId(e.target.value)}
+          title="可选：配对成功后把这台设备绑定到该工作空间（保留其会话与项目）"
+        >
+          <option value="">空间：自动新建</option>
+          {wsCandidates.map((w) => (
+            <option key={w.id} value={w.id}>{w.name || w.id}</option>
+          ))}
+        </select>
       </div>
+      {targetWsId && (
+        <div className="text-[11.5px] text-inkdim leading-relaxed">
+          配对成功后将把该设备绑定到这个已有的工作空间，其
+          <span className="text-ink"> 会话与项目全部保留</span>；
+          <span className="text-inkfaint">（仅列出未绑定设备且形态匹配的空间）</span>
+        </div>
+      )}
 
       {pairCode && (
         <div className="flex items-center gap-3 flex-wrap">
           <span className={cn(
             'font-mono text-[22px] tracking-[0.18em] font-semibold select-all',
-            expired ? 'text-inkfaint line-through' : 'text-accent',
+            dead ? 'text-inkfaint line-through' : 'text-accent',
           )}>
             {pairCode.code}
           </span>
-          <span className={cn('inline-flex items-center gap-1 text-[11.5px]', expired ? 'text-err' : 'text-inkdim')}>
-            <Clock size={11} className="shrink-0" />
-            {expired ? '已过期，请重新生成' : `${left}s 后失效`}
-          </span>
-          <Button variant="ghost" onClick={copy} disabled={expired}>
+          {consumed ? (
+            <span className="inline-flex items-center gap-1 text-[11.5px] text-emerald-400">
+              <Check size={11} className="shrink-0" />
+              已被使用，设备已接入{pairCodeStatus?.consumed_at ? `（${fmtClock(pairCodeStatus.consumed_at)}）` : ''}
+            </span>
+          ) : (
+            <span className={cn('inline-flex items-center gap-1 text-[11.5px]', expired ? 'text-err' : 'text-inkdim')}>
+              <Clock size={11} className="shrink-0" />
+              {expired ? '已过期，请重新生成' : `${left}s 后失效`}
+            </span>
+          )}
+          <Button variant="ghost" onClick={copy} disabled={dead}>
             <Copy size={12} className="mr-1" />复制
           </Button>
           <Button variant="ghost" onClick={clearPairCode}>收起</Button>
@@ -252,7 +366,9 @@ function DeviceCard({ d }: { d: DeviceDTO }) {
  * 设备面板（阶段 C-8）：设备列表 / 配对码签发 / 吊销 / 能力查看。
  *
  * 与后端契约一一对应（api/openapi.yaml 设备段）：
- * `GET /devices`、`POST /devices/pair-codes`、`DELETE /devices/{did}`。
+ * `GET /devices`、`POST /devices/pair-codes`、`GET /devices/pair-codes?code=`、
+ * `DELETE /devices/{did}`。
+ * 配对码状态端点用于轮询「码是否已被端侧用掉」（一次性原子消费，签发响应无法预知）。
  * 设备长连接（/devices/ws）与租约（/sessions/{sid}/lease）不在此面板操作：
  * 前者由端侧 Runner 持有，后者随会话上下文展示。
  */

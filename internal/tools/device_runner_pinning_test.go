@@ -149,19 +149,59 @@ func TestTryDeviceSkipsServerOnlyTool(t *testing.T) {
 		t.Fatal("未指定设备时服务端工具不应被端侧接管")
 	}
 
-	// 指定设备：必须显式失败，既不改派端侧，也不降级本地。
+	// 指定设备 + 纯服务端状态类工具（requires 不含 process）：
+	// 🚨 D1 决策（2026-12）**有意改变**了这里的行为。
+	//
+	// 改造前：一律显式失败（本测试原名「must_fail_explicitly」）。
+	// 改造后：允许回落服务端本地执行 —— 因为它本就不碰设备磁盘，
+	//         在服务端跑是**正确的执行面**，不是「在错误的机器上执行」。
+	//
+	// 为什么这个放宽是安全的（务必理解后再动）：
+	//   ① L3 铁律防的是「fs 类工具被降级到服务端」，而 fs 族全是
+	//      executor=any，**根本不会进入本分支**；
+	//   ② 写 `.harness/` 的 server 工具（plan/todo/memory…）落到哪台机器，
+	//      由 ctx 里的 CapabilityProxy（workspace.invoke 通道）决定，
+	//      能力代理会让它真实写到用户机器上；
+	//   ③ 真正需要端侧资源的工具（requires 含 process）仍然显式失败，
+	//      见下方 TestServerOnlyToolRequiringProcessStillFailsOnDevice。
+	res, ok := r.tryDevice(context.Background(), spec, agent.ToolRunRequest{
+		RunID: "run-1", ToolEventID: "ev-1", ArgsJSON: `{}`, DeviceID: "dev-a",
+	})
+	if ok {
+		t.Fatalf("纯服务端状态类工具应回落本地（ok=false），实际 ok=true 且返回 %+v", res)
+	}
+	// 回落路径**绝不能**产生派发（否则等于越权改派到端侧）。
+	if len(exec.tasks) != 0 {
+		t.Fatalf("服务端工具不应产生派发，实际 %d 次", len(exec.tasks))
+	}
+}
+
+// TestServerOnlyToolRequiringProcessStillFailsOnDevice 守住 D1 的硬边界：
+// 需要端侧独占资源（requires 含 process）却声明为 server 的工具，
+// 在设备空间里**必须**显式失败——既不能回落本地（端侧才有进程），
+// 也不能悄悄改派端侧（越权执行）。
+func TestServerOnlyToolRequiringProcessStillFailsOnDevice(t *testing.T) {
+	exec := &recordingExecutor{res: DeviceTaskResult{Status: model.ToolOK}}
+	r := &Runner{}
+	r.SetDeviceExecutor(exec)
+
+	spec := toolapi.Spec{
+		Name:     "needs_process",
+		Risk:     toolapi.RiskCommand,
+		Executor: toolapi.ExecutorServer,
+		Requires: []string{"process"}, // ← 端侧独占资源
+	}
 	res, ok := r.tryDevice(context.Background(), spec, agent.ToolRunRequest{
 		RunID: "run-1", ToolEventID: "ev-1", ArgsJSON: `{}`, DeviceID: "dev-a",
 	})
 	if !ok {
-		t.Fatal("指定设备 + 服务端专属工具必须显式失败（ok=false 会被调用方降级到本地执行）")
+		t.Fatal("需要端侧进程的工具必须显式失败，不能回落本地")
+	}
+	if res.Status != model.ToolError || res.Error == "" {
+		t.Fatalf("应为可读的显式失败，得到 %+v", res)
 	}
 	if len(exec.tasks) != 0 {
-		t.Fatalf("服务端工具不应产生派发，实际 %d 次", len(exec.tasks))
-	}
-	if res.Status != model.ToolError || res.Executor != model.ExecutorDevice ||
-		res.DeviceID != "dev-a" || res.SourceTrust != model.TrustUntrusted || res.Error == "" {
-		t.Fatalf("应显式失败且归属 device/untrusted，得到 %+v", res)
+		t.Fatal("不得改派端侧")
 	}
 }
 
