@@ -571,7 +571,7 @@ func (r *runner) runRunnerMode(ctx context.Context, h *harnessServer, baseURL st
 		paired.DeviceID, h.Hub.Count()))
 
 	// ---------- R4 派发任务 → 断言收真实回执 ----------
-	fmt.Println("\n[R4] 派发 fs.list → 断言收到真实端侧 task.result（source_trust 恒 untrusted）")
+	fmt.Println("\n[R4] 派发 list_dir → 断言收到真实端侧 task.result（source_trust 恒 untrusted）")
 	taskID := fmt.Sprintf("te-runner-%d", time.Now().UnixNano())
 	runID := fmt.Sprintf("run-runner-%d", time.Now().UnixNano())
 	started := time.Now()
@@ -579,7 +579,10 @@ func (r *runner) runRunnerMode(ctx context.Context, h *harnessServer, baseURL st
 		TaskID:      taskID,
 		RunID:       runID,
 		ToolEventID: taskID, // 跨仓约定：task_id 恒等于 tool_event_id（端侧据此做幂等）
-		ToolName:    "fs.list",
+		// 用**产品侧真实工具名**：`fs.list` 是已弃用的旧名，端侧 executor
+		// 按 `Executor::tool_name()` 精确匹配（注释明确「严禁建立别名」），
+		// 传旧名必然回「未实现该工具」—— 那验证的是错误的名字，不是链路。
+		ToolName: "list_dir",
 		// path 用绝对工作区根：端侧守卫按 roots 白名单判路径，绝对路径最不容易有歧义。
 		Args:    json.RawMessage(fmt.Sprintf(`{"path":%q}`, filepath.ToSlash(workDir))),
 		Timeout: 15 * time.Second,

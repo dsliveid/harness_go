@@ -34,7 +34,7 @@ type stubProxyFactory struct {
 	calls     int
 }
 
-func (s *stubProxyFactory) ProxyFor(context.Context, string) hostimpl.CapabilityProxy {
+func (s *stubProxyFactory) ProxyFor(context.Context, string, string) hostimpl.CapabilityProxy {
 	s.calls++
 	if s.returnNil {
 		return nil

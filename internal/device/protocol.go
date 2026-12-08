@@ -105,11 +105,24 @@ func (t MessageType) IsTaskFrame() bool {
 }
 
 // Valid 是否为已知消息类型。
+//
+// 🚨 **新增帧类型时必须同步本白名单**（2026-12 实测事故，勿重犯）：
+// 曾经 `MsgWorkspaceInvoke` / `MsgWorkspaceInvokeResult` 两帧常量已定义、
+// 收发两侧都实现好了，却**漏加在这里**。后果是一整条断连风暴：
+//   ① 端侧执行完能力原语 → 回 `workspace.invoke.result`；
+//   ② 服务端 `env.Validate()` → `Valid()` 返回 false → 回 `error{device.bad_frame}`；
+//   ③ 端侧把 error 帧当致命错误 → 断开重连；
+//   ④ 重连瞬间服务端判离线 → **R3 取消进行中的对话** → 工具报 `fs.invoke_cancelled`。
+// 表现是「设备每 N 秒莫名断连一次」（实为每个走能力代理的工具调用触发一次），
+// 排查了多轮才定位。`protocol_test.go` 有一条守护测试遍历所有常量断言 Valid()。
 func (t MessageType) Valid() bool {
 	switch t {
 	case MsgHello, MsgWelcome, MsgPing, MsgPong, MsgError,
 		MsgTaskDispatch, MsgTaskProgress, MsgTaskResult, MsgLeaseRevoked,
-		MsgFsList, MsgFsListResult:
+		MsgFsList, MsgFsListResult,
+		// 能力代理原语（workspace.invoke 请求 / 应答）。
+		// 漏掉这两个会让端侧的应答被当成未知帧，进而连锁触发断连 + R3 杀对话。
+		MsgWorkspaceInvoke, MsgWorkspaceInvokeResult:
 		return true
 	}
 	return false
@@ -322,6 +335,18 @@ type WorkspaceInvokePayload struct {
 	// 用 base64 而非裸字符串：写入可能是二进制（如 save_image），
 	// JSON 字符串无法安全承载任意字节序列。
 	Data string `json:"data,omitempty"`
+	// WorkspaceRoot 会话工作区根：**端侧机器上的**绝对路径。
+	//
+	// 存在的理由（2026-12 实测缺陷）：能力代理只传相对路径（如 `.harness/todo.json`），
+	// 端侧靠 `Policy::absolutize` 拼到基准上。若端侧此刻还没有 workspace_base
+	// （首次调用、或 task.dispatch 尚未热更），就会回落到白名单首根 `C:\`，
+	// 拼成 `C:\.harness\todo.json` → 必然 `path_not_found`。
+	// 让每次原语调用自带基准，时序就不再依赖「之前是否跑过 task.dispatch」。
+	//
+	// 🚨 这**绝不是**端侧白名单授权：端侧仍用自己的 Policy 三闸判归属，
+	//    该路径若不可 canonicalize 或落在 roots 外，端侧照样拒绝。
+	//    它只影响「相对路径拼到哪儿」，不扩大任何可访问范围。
+	WorkspaceRoot string `json:"workspace_root,omitempty"`
 }
 
 // WorkspaceInvokeResultPayload 能力原语调用结果（端→服）。

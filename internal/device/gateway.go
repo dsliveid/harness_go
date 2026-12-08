@@ -360,11 +360,22 @@ func (g *Gateway) handleFrame(c *Conn, env Envelope) (fatal bool, err error) {
 			return true, vErr
 		}
 		g.hub.Beat(c.DeviceID(), p.Load, p.CapabilitiesHash, p.ProtocolVersion)
-		c.Send(MustEnvelope(MsgPong, env.ID, PongPayload{
+		// 🚨 pong 发送失败必须可见（2026-12 补强）：
+		//
+		// 原实现丢弃 `c.Send` 的返回值。后果：pong 发不出去时服务端毫无感知，
+		// 而端侧在 `read_timeout`（offline_after+interval，默认 60s）内收不到任何帧，
+		// 会**主动断开并重连**——服务端日志里表现为「周期性 EOF」，却查不出原因
+		// （2026-12 实测：设备每约 60 秒断连一次，端侧零日志）。
+		//
+		// 只记日志、不改变容错行为：读取循环继续，由读超时/断连自然收敛。
+		if sErr := c.Send(MustEnvelope(MsgPong, env.ID, PongPayload{
 			ServerTime:      g.now().UnixMilli(),
 			Pending:         g.pending(c.DeviceID()),
 			ProtocolVersion: CurrentProtocolVersion,
-		}))
+		})); sErr != nil {
+			g.log.Warn("pong 发送失败（端侧将因收不到帧而超时重连）",
+				"device_id", c.DeviceID(), "req_id", env.ID, "err", sErr)
+		}
 		return false, nil
 
 	case MsgHello:

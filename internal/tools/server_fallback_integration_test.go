@@ -49,7 +49,7 @@ type fallbackProxyFactory struct {
 	calls int
 }
 
-func (f *fallbackProxyFactory) ProxyFor(context.Context, string) hostimpl.CapabilityProxy {
+func (f *fallbackProxyFactory) ProxyFor(context.Context, string, string) hostimpl.CapabilityProxy {
 	f.calls++
 	return f.proxy
 }

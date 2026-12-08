@@ -98,7 +98,14 @@ type DeviceWorkspaceResolver interface {
 type CapabilityProxyFactory interface {
 	// ProxyFor 为该设备创建一次调用期使用的代理。
 	// 返回 nil 表示该设备不支持能力代理（调用方应走本地实现）。
-	ProxyFor(ctx context.Context, deviceID string) hostimpl.CapabilityProxy
+	//
+	// workspaceRoot 是**会话工作区根（端侧机器上的绝对路径）**，随每次原语下发，
+	// 供端侧把相对路径拼到正确基准上。为空时端侧回落到自己的 workspace_base
+	// 或白名单首根（行为与改造前一致）。
+	//
+	// 🚨 它**不是**端侧白名单授权：端侧仍用自己 Policy 三闸判归属。
+	// 存在理由见 device.WorkspaceInvokePayload.WorkspaceRoot 的注释。
+	ProxyFor(ctx context.Context, deviceID, workspaceRoot string) hostimpl.CapabilityProxy
 }
 
 // NewRunner 创建执行适配器。
@@ -182,7 +189,11 @@ func (r *Runner) capabilityProxyFor(ctx context.Context, sessionID string) (host
 		// 未绑定设备 = 服务端空间/纯对话：走本地实现是正确的执行面。
 		return nil, nil
 	}
-	p := r.proxyFactory.ProxyFor(ctx, deviceID)
+	// 会话工作区根：与 task.dispatch 同源（阶段 C 的 WorkspaceRootResolver，
+	// 对设备空间返回 sessions.project_dir）。解析失败/为空都不阻断——端侧会
+	// 回落自己的 workspace_base 或白名单首根，行为与改造前一致。
+	workspaceRoot := r.sessionWorkspaceRoot(ctx, sessionID)
+	p := r.proxyFactory.ProxyFor(ctx, deviceID, workspaceRoot)
 	if p == nil {
 		// 工厂明确表示该设备不支持：显式失败，绝不静默写本地。
 		return nil, fmt.Errorf("设备 %s 不支持工作区能力代理（拒绝回落服务端本地读写）", deviceID)

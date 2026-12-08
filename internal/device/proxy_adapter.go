@@ -35,21 +35,35 @@ var _ hostimpl.CapabilityProxy = (*ProxyAdapter)(nil)
 type ProxyAdapter struct {
 	proxy    *WorkspaceProxy
 	deviceID string
+	// workspaceRoot 会话工作区根（端侧机器上的绝对路径），随每次原语下发。
+	//
+	// 为什么在适配器上而不是每次现查：一次工具调用可能连发多个原语
+	// （write_file 会先 read 旧内容做 diff），现查会重复打库；
+	// 且同一调用期内该值不变。
+	workspaceRoot string
 }
 
 // NewProxyAdapter 创建适配器。proxy 为 nil 时返回 nil（调用方据此关闭代理）。
-func NewProxyAdapter(proxy *WorkspaceProxy, deviceID string) *ProxyAdapter {
+//
+// workspaceRoot 可为空（未取到会话项目目录 / 旧数据）：端侧会回落到自己的
+// workspace_base 或白名单首根，行为与改造前一致。
+func NewProxyAdapter(proxy *WorkspaceProxy, deviceID, workspaceRoot string) *ProxyAdapter {
 	if proxy == nil || strings.TrimSpace(deviceID) == "" {
 		return nil
 	}
-	return &ProxyAdapter{proxy: proxy, deviceID: strings.TrimSpace(deviceID)}
+	return &ProxyAdapter{
+		proxy:         proxy,
+		deviceID:      strings.TrimSpace(deviceID),
+		workspaceRoot: strings.TrimSpace(workspaceRoot),
+	}
 }
 
 // ReadFile 实现 hostimpl.CapabilityProxy。
 func (a *ProxyAdapter) ReadFile(ctx context.Context, rel string) ([]byte, error) {
 	res, err := a.proxy.Invoke(ctx, a.deviceID, WorkspaceInvokePayload{
-		Op:   WorkspaceOpReadFile,
-		Path: rel,
+		Op:            WorkspaceOpReadFile,
+		Path:          rel,
+		WorkspaceRoot: a.workspaceRoot,
 	})
 	if err != nil {
 		return nil, err
@@ -69,9 +83,10 @@ func (a *ProxyAdapter) ReadFile(ctx context.Context, rel string) ([]byte, error)
 // WriteFile 实现 hostimpl.CapabilityProxy。
 func (a *ProxyAdapter) WriteFile(ctx context.Context, rel string, data []byte) error {
 	res, err := a.proxy.Invoke(ctx, a.deviceID, WorkspaceInvokePayload{
-		Op:   WorkspaceOpWriteFile,
-		Path: rel,
-		Data: base64.StdEncoding.EncodeToString(data),
+		Op:            WorkspaceOpWriteFile,
+		Path:          rel,
+		Data:          base64.StdEncoding.EncodeToString(data),
+		WorkspaceRoot: a.workspaceRoot,
 	})
 	if err != nil {
 		return err
@@ -85,8 +100,9 @@ func (a *ProxyAdapter) WriteFile(ctx context.Context, rel string, data []byte) e
 // List 实现 hostimpl.CapabilityProxy。
 func (a *ProxyAdapter) List(ctx context.Context, rel string) ([]string, error) {
 	res, err := a.proxy.Invoke(ctx, a.deviceID, WorkspaceInvokePayload{
-		Op:   WorkspaceOpList,
-		Path: rel,
+		Op:            WorkspaceOpList,
+		Path:          rel,
+		WorkspaceRoot: a.workspaceRoot,
 	})
 	if err != nil {
 		return nil, err
@@ -110,9 +126,11 @@ func NewProxyFactory(proxy *WorkspaceProxy) *ProxyFactory {
 // ProxyFor 为该设备创建一次调用期使用的代理。
 //
 // 返回 nil 表示代理未装配（调用方据此走服务端本地执行）。
-func (f *ProxyFactory) ProxyFor(_ context.Context, deviceID string) hostimpl.CapabilityProxy {
+//
+// workspaceRoot 原样带进适配器，随每次原语下发（详见 NewProxyAdapter 注释）。
+func (f *ProxyFactory) ProxyFor(_ context.Context, deviceID, workspaceRoot string) hostimpl.CapabilityProxy {
 	if f == nil || f.proxy == nil {
 		return nil
 	}
-	return NewProxyAdapter(f.proxy, deviceID)
+	return NewProxyAdapter(f.proxy, deviceID, workspaceRoot)
 }
