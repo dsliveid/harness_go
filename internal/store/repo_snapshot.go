@@ -39,10 +39,10 @@ func (r *SnapshotsRepo) Insert(ctx context.Context, snap *model.Snapshot) error 
 	return r.s.withTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO snapshots(id, session_id, run_id, tool_event_id, task_id,
-			                       kind, paths_json, size, created_at)
-			 VALUES(?,?,?,?,?,?,?,?,?)`,
+			                       device_id, kind, paths_json, size, created_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?)`,
 			snap.ID, snap.SessionID, snap.RunID, snap.ToolEventID, snap.TaskID,
-			snap.Kind, string(paths), snap.Size, snap.CreatedAt)
+			snap.DeviceID, snap.Kind, string(paths), snap.Size, snap.CreatedAt)
 		if err != nil {
 			return fmt.Errorf("store: 写入快照行失败: %w", err)
 		}
@@ -53,7 +53,7 @@ func (r *SnapshotsRepo) Insert(ctx context.Context, snap *model.Snapshot) error 
 // Get 读取快照行。
 func (r *SnapshotsRepo) Get(ctx context.Context, id string) (model.Snapshot, error) {
 	row := r.s.conn().QueryRowContext(ctx,
-		`SELECT id, session_id, run_id, tool_event_id, task_id, kind, paths_json, size, created_at
+		`SELECT id, session_id, run_id, tool_event_id, task_id, device_id, kind, paths_json, size, created_at
 		 FROM snapshots WHERE id = ?`, id)
 	return scanSnapshot(row)
 }
@@ -64,7 +64,7 @@ func (r *SnapshotsRepo) ListBySession(ctx context.Context, sessionID string, lim
 		limit = 100
 	}
 	rows, err := r.s.conn().QueryContext(ctx,
-		`SELECT id, session_id, run_id, tool_event_id, task_id, kind, paths_json, size, created_at
+		`SELECT id, session_id, run_id, tool_event_id, task_id, device_id, kind, paths_json, size, created_at
 		 FROM snapshots WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
 		sessionID, limit)
 	if err != nil {
@@ -88,7 +88,7 @@ func (r *SnapshotsRepo) ListRecent(ctx context.Context, limit int) ([]model.Snap
 		limit = 100
 	}
 	rows, err := r.s.conn().QueryContext(ctx,
-		`SELECT id, session_id, run_id, tool_event_id, task_id, kind, paths_json, size, created_at
+		`SELECT id, session_id, run_id, tool_event_id, task_id, device_id, kind, paths_json, size, created_at
 		 FROM snapshots ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: 列出最近快照失败: %w", err)
@@ -253,9 +253,10 @@ func scanSnapshot(sc rowScanner) (model.Snapshot, error) {
 		runID     sql.NullString
 		eventID   sql.NullString
 		taskID    sql.NullString
+		deviceID  sql.NullString
 		pathsJSON string
 	)
-	if err := sc.Scan(&snap.ID, &sessionID, &runID, &eventID, &taskID,
+	if err := sc.Scan(&snap.ID, &sessionID, &runID, &eventID, &taskID, &deviceID,
 		&snap.Kind, &pathsJSON, &snap.Size, &snap.CreatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.Snapshot{}, ErrSnapshotNotFound
@@ -266,6 +267,8 @@ func scanSnapshot(sc rowScanner) (model.Snapshot, error) {
 	snap.RunID = runID.String
 	snap.ToolEventID = eventID.String
 	snap.TaskID = taskID.String
+	// 空串 = 服务端本地（迁移 0018 之前的所有存量行，天然语义正确）。
+	snap.DeviceID = deviceID.String
 	if err := json.Unmarshal([]byte(pathsJSON), &snap.Paths); err != nil {
 		return model.Snapshot{}, fmt.Errorf("store: 解析快照路径失败: %w", err)
 	}

@@ -65,15 +65,24 @@ type SnapshotBinding struct {
 
 // Snapshot 全局快照行（主库 snapshots 表；内容本体在 data/snapshots/blobs CAS）。
 type Snapshot struct {
-	ID          string            `json:"id"`
-	SessionID   string            `json:"session_id,omitempty"`
-	RunID       string            `json:"run_id,omitempty"`
-	ToolEventID string            `json:"tool_event_id,omitempty"`
-	TaskID      string            `json:"task_id,omitempty"`
-	Kind        string            `json:"kind"` // before | after | checkpoint
-	Paths       []SnapshotBinding `json:"paths"`
-	Size        int64             `json:"size"`
-	CreatedAt   int64             `json:"created_at"`
+	ID          string `json:"id"`
+	SessionID   string `json:"session_id,omitempty"`
+	RunID       string `json:"run_id,omitempty"`
+	ToolEventID string `json:"tool_event_id,omitempty"`
+	TaskID      string `json:"task_id,omitempty"`
+	// DeviceID 快照归属设备（2026-12 新增，迁移 0018）。
+	//
+	// 空串 = **服务端本地**快照（内容在服务端 CAS，`Restore` 走本地路径）。
+	// 非空 = **设备本地**快照：内容留在用户机器上（`<state>/snapshots/write/`），
+	// 服务端只持有这一行元数据，恢复必须经设备通道下发（阶段 B）。
+	//
+	// 为什么用空串而非 NULL 表示本地：存量行（迁移前的 120 条）全部由服务端
+	// 本地执行产生，`NOT NULL DEFAULT ''` 让它们天然语义正确，无需回填。
+	DeviceID  string            `json:"device_id,omitempty"`
+	Kind      string            `json:"kind"` // before | after | checkpoint
+	Paths     []SnapshotBinding `json:"paths"`
+	Size      int64             `json:"size"`
+	CreatedAt int64             `json:"created_at"`
 }
 
 // RollbackMode 回滚粒度。
