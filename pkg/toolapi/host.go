@@ -65,6 +65,31 @@ type ToolCatalogHost interface {
 	ToolSpecs() []Spec
 }
 
+// SessionToolCatalogHost 可选的「按会话投影的工具目录」能力（由 Host 额外实现）。
+//
+// # 为什么必须有它（2026-12 事故取证）
+//
+// ToolCatalogHost.ToolSpecs 返回的是**全局注册表全量**。而真正注入给模型的工具集
+// 走的是按会话归属设备 capabilities 的投影（service.ToolView.RefsForSession）。
+// 两者不一致时，lookup_tool 会把「本设备根本没装」的工具列成可用 —— 模型照着名录
+// 调用必然被端侧硬闸拒绝（device_tool_not_installed，不可重试、不降级、不改派），
+// 事故会话 d9763577 就是这样把 run_command 当成可调用工具的。
+//
+// 本端口让 lookup_tool 拿到的名录**反映本次会话真实可用的工具集**。
+//
+// 🚨 fail-closed 契约：ok=false 表示「投影不可得」（无会话上下文 / 会话查询失败 /
+// 设备归属解析失败）。调用方必须据此**少给**（明确告知无法判定），
+// 绝不允许在投影失败时回落成全量注册表 —— 那正是被修复的误导来源。
+//
+// 刻意与 ToolCatalogHost 分离（同一手法见 ContextWorkspace）：只实现全量目录的
+// 宿主（测试桩、第三方）依旧编译通过并有既有行为。
+type SessionToolCatalogHost interface {
+	// ToolSpecsForSession 返回该次调用所属会话**实际可用**的工具规格。
+	//
+	// ok=false ⇒ 无法判定（调用方必须 fail-closed，不得回落全量）。
+	ToolSpecsForSession(ctx context.Context) ([]Spec, bool)
+}
+
 // MemoryIndexer 可选的「记忆索引同步」能力（由 Host 额外实现）。
 //
 // # 为什么写侧插件需要它

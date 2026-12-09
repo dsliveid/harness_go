@@ -46,6 +46,12 @@ type Options struct {
 	// ToolSpecsFn 工具规格读取源（lookup_tool 的 schema 真源；SetToolSpecs 注入）。
 	// 接 registry.Specs —— 直接读注册表，不另建副本。
 	ToolSpecsFn func() []toolapi.Spec
+	// SessionToolSpecsFn 会话级工具规格投影源（lookup_tool 名录按会话可见集投影）。
+	//
+	// 返回 (specs, ok)：ok=false 表示「无法判定本次会话的可见集」（无 CallInfo 会话、
+	// 会话查询失败、设备归属解析失败）。装配层必须据此 fail-closed，
+	// 绝不可回落 ToolSpecsFn 的全量 —— 那正是事故里模型看到 run_command 的原因。
+	SessionToolSpecsFn func(ctx context.Context) ([]toolapi.Spec, bool)
 	// MemoryIndexFn 记忆写后索引同步（memory 插件的 IndexMemoryer 端口；SetMemoryIndexer 注入）。
 	MemoryIndexFn func(ctx context.Context, layer, fileName string) (bool, string)
 	// Images 图像能力（D：generate_image / recognize_image；SetImages 注入）。
@@ -193,6 +199,34 @@ func (h *Host) ToolSpecs() []toolapi.Spec {
 
 // SetToolSpecs 后置注入工具规格读取源（装配点接 registry.Specs）。
 func (h *Host) SetToolSpecs(fn func() []toolapi.Spec) { h.opts.ToolSpecsFn = fn }
+
+// ToolSpecsForSession 实现 toolapi.SessionToolCatalogHost：返回本次会话实际可用的工具规格。
+//
+// 为什么与 ToolSpecs 分开：ToolSpecs 是「注册表全量」（schema 真源，随改档即时生效），
+// 而本方法是「按会话归属设备 capabilities 投影后的可见集」。lookup_tool 的名录必须用后者，
+// 否则会把本设备没装的工具列成可用（端侧硬闸 device_tool_not_installed，调用必失败）。
+//
+// 🚨 fail-closed：未注入投影源、或无会话上下文（CallInfo.SessionID 为空）、
+// 或投影源自己判不出（ok=false）时一律返回 ok=false。
+// 调用方（lookup_tool）据此**少给**（显式告知无法判定），绝不回落全量。
+func (h *Host) ToolSpecsForSession(ctx context.Context) ([]toolapi.Spec, bool) {
+	if h.opts.SessionToolSpecsFn == nil {
+		return nil, false
+	}
+	if ctx == nil {
+		return nil, false
+	}
+	// 无会话锚点的调用（如测试直调、后台任务）无法投影 —— 老实说"判不了"。
+	if toolapi.CallInfoFrom(ctx).SessionID == "" {
+		return nil, false
+	}
+	return h.opts.SessionToolSpecsFn(ctx)
+}
+
+// SetToolSpecsForSession 后置注入会话级工具规格投影源（装配点接 ToolView 投影闭包）。
+func (h *Host) SetToolSpecsForSession(fn func(ctx context.Context) ([]toolapi.Spec, bool)) {
+	h.opts.SessionToolSpecsFn = fn
+}
 
 // IndexMemoryFile 实现 toolapi.MemoryIndexer：写后同步单条记忆进检索索引。
 //

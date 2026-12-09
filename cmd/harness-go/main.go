@@ -461,6 +461,44 @@ func run() error {
 		BaseRefs:   toolRunner.PromptRefs,
 		ServerOnly: serverOnlyTool,
 	})
+	// lookup_tool 名录必须按会话可见集投影（2026-12 事故修复）。
+	//
+	// 事故：模型通过名录看到 run_command（全局注册表里的 core 档）就直接调用，
+	// 而该设备 capabilities 未申报 run_command → 端侧硬闸 device_tool_not_installed
+	// 拒绝（不可重试）。根因是名录读全量注册表，与真正注入的投影集脱节。
+	//
+	// 这里注入的是**与 RunService 同一实例**的 ToolView：投影规则只有一份
+	// （RefsForSession），名录与注入永不漂移。schema 仍取自注册表注册项（唯一真源），
+	// 但候选集合被可见集裁剪。
+	//
+	// 🚨 fail-closed：会话查不到 / 归属设备解析失败一律返回 ok=false，
+	// lookup_tool 会明确说"无法判定"，绝不由本闭包回落全量。
+	toolHost.SetToolSpecsForSession(func(ctx context.Context) ([]toolapi.Spec, bool) {
+		sessionID := strings.TrimSpace(toolapi.CallInfoFrom(ctx).SessionID)
+		if sessionID == "" {
+			return nil, false
+		}
+		sess, sErr := mainStore.Sessions().Get(ctx, sessionID)
+		if sErr != nil || sess == nil {
+			return nil, false
+		}
+		refs, vErr := toolView.RefsForSession(ctx, sess)
+		if vErr != nil {
+			return nil, false
+		}
+		visible := make(map[string]struct{}, len(refs))
+		for _, r := range refs {
+			visible[r.Name] = struct{}{}
+		}
+		all := toolRunner.Specs()
+		out := make([]toolapi.Spec, 0, len(all))
+		for _, sp := range all {
+			if _, ok := visible[sp.Name]; ok {
+				out = append(out, sp)
+			}
+		}
+		return out, true
+	})
 	childRunner := service.NewChildRunner(service.ChildRunnerOptions{
 		Sessions:   sessionStore,
 		Engine:     engine,

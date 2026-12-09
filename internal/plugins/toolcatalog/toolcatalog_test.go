@@ -17,6 +17,24 @@ type catalogHost struct {
 
 func (h catalogHost) ToolSpecs() []toolapi.Spec { return h.specs }
 
+// sessionCatalogHost 同时实现全量目录 + 会话投影（模拟真实 hostimpl.Host）。
+//
+// projected=false 用于模拟「会话/设备归属解析失败」的 fail-closed 分支。
+type sessionCatalogHost struct {
+	catalogHost
+	visible   []toolapi.Spec
+	projected bool
+	calls     int
+}
+
+func (h *sessionCatalogHost) ToolSpecsForSession(_ context.Context) ([]toolapi.Spec, bool) {
+	h.calls++
+	if !h.projected {
+		return nil, false
+	}
+	return h.visible, true
+}
+
 func spec(name, tier, risk, desc, schema string) toolapi.Spec {
 	return toolapi.Spec{
 		Name: name, Description: desc, Tier: toolapi.Tier(tier),
@@ -110,5 +128,107 @@ func TestManifestIsCoreTier(t *testing.T) {
 	}
 	if tools[0].Risk != toolapi.RiskReadonly {
 		t.Fatalf("lookup_tool 应为 readonly，实际 %q", tools[0].Risk)
+	}
+}
+
+// TestCatalogExcludesToolsNotInstalledOnDevice 名录不得包含「本设备未安装」的工具。
+//
+// 事故会话 d9763577：设备 capabilities 没申报 run_command，但名录读全局注册表，
+// 把 run_command 列成 core 档可用 → 模型直接调用 → 端侧硬闸 device_tool_not_installed
+// （不可重试）拒绝。本用例钉死名录必须按会话可见集投影。
+func TestCatalogExcludesToolsNotInstalledOnDevice(t *testing.T) {
+	h := &sessionCatalogHost{
+		catalogHost: catalogHost{Host: plugintest.New(t), specs: []toolapi.Spec{
+			spec("read_file", "core", "readonly", "读文件", `{}`),
+			spec("write_file", "core", "write", "写文件", `{}`),
+			// 全局注册表里有、但本设备未安装：
+			spec("run_command", "core", "command", "跑命令", `{}`),
+		}},
+		visible: []toolapi.Spec{
+			spec("read_file", "core", "readonly", "读文件", `{}`),
+			spec("write_file", "core", "write", "写文件", `{}`),
+		},
+		projected: true,
+	}
+	res, err := lookupTool(context.Background(), h, &toolapi.Call{Args: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("名录不应报错: %q", res.Content)
+	}
+	if strings.Contains(res.Content, "run_command") {
+		t.Fatalf("名录绝不能列出本设备未安装的工具 run_command: %q", res.Content)
+	}
+	for _, want := range []string{"read_file", "write_file"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("名录缺少已安装工具 %q: %q", want, res.Content)
+		}
+	}
+	// 文案不得再声称"core 是注册表全量"这种误导表述。
+	if strings.Contains(res.Content, "定义已全量注入") {
+		t.Fatalf("必须修正「core 定义已全量注入」的矛盾文案: %q", res.Content)
+	}
+	if !strings.Contains(res.Content, "本设备未安装") {
+		t.Fatalf("名录必须显式说明未列出者在本设备未安装: %q", res.Content)
+	}
+}
+
+// TestLookupNotInstalledToolIsExplicit 未安装工具按名查询必须显式说明"调用必失败（不可重试）"。
+func TestLookupNotInstalledToolIsExplicit(t *testing.T) {
+	h := &sessionCatalogHost{
+		catalogHost: catalogHost{Host: plugintest.New(t), specs: []toolapi.Spec{
+			spec("read_file", "core", "readonly", "读文件", `{}`),
+			spec("run_command", "core", "command", "跑命令", `{}`),
+		}},
+		visible:   []toolapi.Spec{spec("read_file", "core", "readonly", "读文件", `{}`)},
+		projected: true,
+	}
+	res, _ := lookupTool(context.Background(), h, &toolapi.Call{Args: []byte(`{"name":"run_command"}`)})
+	if !res.IsError {
+		t.Fatalf("未安装工具必须返回错误结果: %q", res.Content)
+	}
+	for _, want := range []string{"本设备未安装", "device_tool_not_installed", "不可重试"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("未安装提示缺少 %q: %q", want, res.Content)
+		}
+	}
+}
+
+// TestProjectionUnavailableFailsClosed 投影判不出时**不得**回落全量名录（fail-closed）。
+//
+// 这是修复的安全侧：宁可不列，也不能给模型一份"注册表全量"去误导它。
+func TestProjectionUnavailableFailsClosed(t *testing.T) {
+	h := &sessionCatalogHost{
+		catalogHost: catalogHost{Host: plugintest.New(t), specs: []toolapi.Spec{
+			spec("read_file", "core", "readonly", "读文件", `{}`),
+			spec("run_command", "core", "command", "跑命令", `{}`),
+		}},
+		projected: false, // 会话/设备归属未解析
+	}
+	res, _ := lookupTool(context.Background(), h, &toolapi.Call{Args: []byte(`{}`)})
+	if !res.IsError {
+		t.Fatalf("投影不可得时必须返回错误（不得列全量）: %q", res.Content)
+	}
+	if strings.Contains(res.Content, "run_command") || strings.Contains(res.Content, "read_file") {
+		t.Fatalf("投影不可得时绝不能列出任何工具名: %q", res.Content)
+	}
+	if !strings.Contains(res.Content, "无法判定") {
+		t.Fatalf("必须如实告知无法判定: %q", res.Content)
+	}
+}
+
+// TestRenderSpecStillWorksWithProjection 投影路径下单工具规范仍可取到（功能不退化）。
+func TestRenderSpecStillWorksWithProjection(t *testing.T) {
+	h := &sessionCatalogHost{
+		catalogHost: catalogHost{Host: plugintest.New(t), specs: []toolapi.Spec{
+			spec("read_file", "core", "readonly", "读文件", `{"type":"object"}`),
+		}},
+		visible:   []toolapi.Spec{spec("read_file", "core", "readonly", "读文件", `{"type":"object"}`)},
+		projected: true,
+	}
+	res, _ := lookupTool(context.Background(), h, &toolapi.Call{Args: []byte(`{"name":"read_file"}`)})
+	if res.IsError || !strings.Contains(res.Content, "完整参数规范") {
+		t.Fatalf("已安装工具必须能取到规范: %q", res.Content)
 	}
 }

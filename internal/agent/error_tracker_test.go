@@ -136,17 +136,17 @@ func TestIsToolFailureRecognizesExecError(t *testing.T) {
 func TestIsToolFailureRecognizesDeviceErrorCodes(t *testing.T) {
 	cases := map[string]bool{
 		// 实测事故里的两条原始文案（逐字取自 tool_events.error）
-		"timeout: 执行超时":                            true,
+		"timeout: 执行超时": true,
 		"fs.path_denied: 该目录不在允许的范围内：go.mod": true,
 		// 其余端侧 fs.* 与 device.* 码
 		"fs.path_not_found: 目录不存在": true,
-		"fs.host_offline: 设备不在线":  true,
-		"fs.host_timeout: 列举超时":   true,
+		"fs.host_offline: 设备不在线":   true,
+		"fs.host_timeout: 列举超时":    true,
 		"device_timeout":           true,
 		"device_offline":           true,
 		"device_unavailable":       true,
 		// 正常输出不得误判为失败
-		"go.mod 内容如下":      false,
+		"go.mod 内容如下":       false,
 		"timeout_s=400 已生效": false,
 	}
 	for content, want := range cases {
@@ -154,5 +154,126 @@ func TestIsToolFailureRecognizesDeviceErrorCodes(t *testing.T) {
 		if got != want {
 			t.Fatalf("isToolFailure(%q) = %v，期望 %v", content, got, want)
 		}
+	}
+}
+
+// TestRootCausePrefixExtraction 根因前缀必须能从引擎包装后的正文里被剥出来。
+//
+// 引擎在 execTool 里给端侧失败统一加「工具执行失败: 」前缀（engine.go），
+// 若提取时不剥这一层，端侧错误码永远匹配不到根因 → 聚合维度失效。
+func TestRootCausePrefixExtraction(t *testing.T) {
+	cases := map[string]string{
+		// 引擎包装一层后仍必须认出端侧错误码
+		"工具执行失败: fs.path_not_found: 目录不存在：C:\\x\\.harness":  "fs.path_not_found",
+		"fs.path_not_found: 目录不存在":                          "fs.path_not_found",
+		"工具执行失败: device_tool_not_installed：run_command 未安装": "device_tool_not_installed",
+		"工具执行失败: fs.path_denied: 越界":                        "fs.path_denied",
+		"工具执行失败: timeout: 执行超时":                             "timeout",
+		// 纯引擎/审批层失败不含根因 → 必须返回空（不可归并，避免假聚合）
+		"工具执行失败: exit=1": "",
+		"denied: 风险过高":   "",
+		"审批登记失败: x":      "",
+		// 普通成功输出
+		"go.mod 内容如下": "",
+	}
+	for content, want := range cases {
+		if got := rootCausePrefix(content); got != want {
+			t.Fatalf("rootCausePrefix(%q) = %q，期望 %q", content, got, want)
+		}
+	}
+}
+
+// TestRootCauseAggregationAcrossTools 同根因换三个不同工具名连续失败，达阈值必须告警。
+//
+// 事故会话 d9763577 的真实形态：todo / create_plan / write_file 各失败 1 次，
+// 错误码全是 fs.path_not_found（`.harness` 目录不存在）。按工具名计数每个都只有 1，
+// 永远到不了 maxConsecutiveToolFailures → 模型换工具名就绕过了全部守护。
+func TestRootCauseAggregationAcrossTools(t *testing.T) {
+	tr := newToolErrorTracker()
+	failure := "工具执行失败: fs.path_not_found: 目录不存在：C:\\proj\\.harness"
+	tools := []string{"todo", "create_plan", "write_file"}
+
+	var warned bool
+	var prefix string
+	var n int
+	for i, name := range tools {
+		// 既有语义：按工具名计数**不得**因换名字而达阈值（每个都只有 1 次）。
+		overTool, toolN := tr.recordFailure(name)
+		if overTool {
+			t.Fatalf("第 %d 个工具 %s 单工具计数不应超限（各失败 1 次），实际 n=%d", i+1, name, toolN)
+		}
+		warned, prefix, n = tr.recordRootCause(name, failure)
+	}
+
+	if !warned {
+		t.Fatalf("同一根因连续 %d 次跨工具失败后必须触发聚合告警", len(tools))
+	}
+	if prefix != "fs.path_not_found" {
+		t.Fatalf("根因前缀应为 fs.path_not_found，实际 %q", prefix)
+	}
+	if n != len(tools) {
+		t.Fatalf("聚合计数应为 %d，实际 %d", len(tools), n)
+	}
+	notice := toolRootCauseWarning(prefix, n, tr.rootCauseTools[prefix])
+	for _, want := range []string{
+		"同一根因已连续失败",
+		"fs.path_not_found",
+		"换工具名",
+		"todo",
+		"create_plan",
+		"write_file",
+	} {
+		if !strings.Contains(notice, want) {
+			t.Fatalf("聚合告警缺少 %q：%s", want, notice)
+		}
+	}
+}
+
+// TestRootCauseThresholdNotReachedOnSingleFailure 单次根因失败不得告警（避免噪声）。
+func TestRootCauseThresholdNotReachedOnSingleFailure(t *testing.T) {
+	tr := newToolErrorTracker()
+	warned, _, n := tr.recordRootCause("todo", "工具执行失败: fs.path_not_found: x")
+	if warned || n != 1 {
+		t.Fatalf("首次根因失败不应告警，warned=%v n=%d", warned, n)
+	}
+}
+
+// TestRootCauseChainBrokenByDifferentRootCause 不同根因必须打断连续链（防误报）。
+//
+// A→B→A 三次失败中 A 只是"出现 2 次"，不是"连续 2 次"，不得告警。
+func TestRootCauseChainBrokenByDifferentRootCause(t *testing.T) {
+	tr := newToolErrorTracker()
+	tr.recordRootCause("todo", "工具执行失败: fs.path_not_found: x")
+	tr.recordRootCause("todo", "工具执行失败: fs.path_denied: y")
+	warned, _, n := tr.recordRootCause("todo", "工具执行失败: fs.path_not_found: x")
+	if warned {
+		t.Fatalf("根因链被打断后不应告警，实际 n=%d", n)
+	}
+	if n != 1 {
+		t.Fatalf("被打断后应重新从 1 计数，实际 %d", n)
+	}
+}
+
+// TestRootCauseUnknownFailureNotBucketed 无法提取根因的失败**不得**塞进任何桶。
+func TestRootCauseUnknownFailureNotBucketed(t *testing.T) {
+	tr := newToolErrorTracker()
+	for i := 0; i < 5; i++ {
+		if warned, prefix, n := tr.recordRootCause("run_command", "工具执行失败: exit=1"); warned || prefix != "" || n != 0 {
+			t.Fatalf("未知根因不得归并，got warned=%v prefix=%q n=%d", warned, prefix, n)
+		}
+	}
+	if len(tr.rootCauses) != 0 {
+		t.Fatalf("未知根因不得产生桶，实际 %+v", tr.rootCauses)
+	}
+}
+
+// TestRootCauseResetOnSuccess 成功必须清零根因桶（问题已修复就不该继续告警）。
+func TestRootCauseResetOnSuccess(t *testing.T) {
+	tr := newToolErrorTracker()
+	tr.recordRootCause("todo", "工具执行失败: fs.path_not_found: x")
+	tr.recordSuccess("todo")
+	warned, _, n := tr.recordRootCause("write_file", "工具执行失败: fs.path_not_found: x")
+	if warned || n != 1 {
+		t.Fatalf("成功后根因链应清零，got warned=%v n=%d", warned, n)
 	}
 }
