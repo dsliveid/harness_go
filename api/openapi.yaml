@@ -3666,16 +3666,25 @@ components:
         updated_at: { type: integer, format: int64, description: Unix 毫秒 }
     PairCode:
       type: object
-      required: [code, expires_at, ttl_s]
+      required: [code, expires_at, ttl_s, server_now]
       properties:
         code: { type: string, description: 6 位数字，一次性消费 }
         expires_at: { type: integer, format: int64, description: Unix 毫秒 }
         ttl_s: { type: integer, description: 有效期（秒），默认 120 }
+        server_now:
+          type: integer
+          format: int64
+          description: |
+            服务端**签发时刻**（Unix 毫秒）。
+            🚨 `expires_at` 是服务端时钟，而控制台倒计时跑在浏览器时钟上。
+            **禁止**用本机 `Date.now()` 直接硬减 `expires_at` —— 客户端快几十秒就会把
+            仍在有效期的码显示成「已过期」。正确用法：先用 `server_now - 本机时间`
+            估算偏移（建议取往返中点以抵消一半网络延迟），再在服务端时间轴上倒计时。
         device_name: { type: string }
         device_kind: { $ref: "#/components/schemas/DeviceKind" }
     PairCodeStatus:
       type: object
-      required: [code, status, expires_at, ttl_s]
+      required: [code, status, expires_at, ttl_s, server_now]
       properties:
         code: { type: string, description: 6 位数字配对码 }
         status:
@@ -3686,6 +3695,13 @@ components:
             判定只在服务端完成，客户端不得自行推断。
         expires_at: { type: integer, format: int64, description: Unix 毫秒 }
         ttl_s: { type: integer, description: 有效期（秒），默认 120 }
+        server_now:
+          type: integer
+          format: int64
+          description: |
+            服务端**判定本次 status 时所用的时刻**（Unix 毫秒），与 `status` 同源同刻。
+            客户端据此校正本机时钟偏移；**存在 `status` 时必须以它为准**，
+            不得用本机时钟估算的剩余秒数去推翻服务端结论。
         consumed_at:
           type: integer
           format: int64

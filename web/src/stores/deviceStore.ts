@@ -26,6 +26,17 @@ interface DeviceState {
    * 服务端仍显示还有 Ns 可用」的错位。null = 尚未查到（UI 回落到本地倒计时）。
    */
   pairCodeStatus: PairCodeStatusDTO | null
+  /**
+   * 时钟偏移估算：`服务端时间 - 本机时间`（毫秒）。
+   *
+   * 为什么需要：`expires_at` 是**服务端时钟**，而 UI 倒计时跑在浏览器时钟上。
+   * 两者基准不同，客户端快几十秒就会把仍在有效期的码显示成「已过期」，
+   * 慢几十秒则显示「还有 Ns」而端侧其实已换不了码。
+   *
+   * 取值来源：每次拿到带 `server_now` 的响应时用往返中点重算（见 estimateSkew）。
+   * 旧服务端不下发该字段时**保持原值**（不清零），避免混布时偏移反复跳变。
+   */
+  clockSkewMs: number
   /** 会话租约（按会话 id 缓存；无租约 = active=true / epoch=0 / holder=''） */
   leases: Record<string, SessionLeaseDTO>
   loading: boolean
@@ -47,10 +58,25 @@ interface DeviceState {
 /** 设备域错误统一转可读文案（503 device.disabled 属正常降级，不当作故障弹错） */
 function deviceErrorText(e: unknown): string {
   if (e instanceof ApiError) {
-    if (e.code === 'device.disabled') return '设备功能未启用（服务端未装配 devices 段）'
+    if (e.code === 'device.disabled') return '设备功能未启用（服务端未装配 devices 配置段）'
     return e.message || `请求失败（${e.code}）`
   }
   return e instanceof Error ? e.message : '未知错误'
+}
+
+/**
+ * 估算 `服务端时间 - 本机时间` 的偏移（毫秒）。
+ *
+ * 为什么用**往返中点**（t0+t1)/2 而不是响应到达时刻 t1：
+ * 单程网络延迟假设对称，取中点可抵消约一半延迟误差。TTL 只有 120s，
+ * 几十毫秒的残余误差完全无害；而直接用 t1 会在高延迟链路上系统性低估偏移。
+ *
+ * 返回 null 表示「无法估算」，调用方据此**保留原偏移**而不是清零：
+ * 旧服务端不下发 server_now，若每次都清零，混布场景下偏移会随轮询反复跳变。
+ */
+function estimateSkew(serverNow: number | undefined, t0: number, t1: number): number | null {
+  if (typeof serverNow !== 'number' || !Number.isFinite(serverNow) || serverNow <= 0) return null
+  return Math.round(serverNow - (t0 + t1) / 2)
 }
 
 export const useDevices = create<DeviceState>((set, get) => ({
@@ -60,6 +86,7 @@ export const useDevices = create<DeviceState>((set, get) => ({
   offlineAfterSec: 45,
   pairCode: null,
   pairCodeStatus: null,
+  clockSkewMs: 0,
   leases: {},
   loading: false,
   error: '',
@@ -82,6 +109,7 @@ export const useDevices = create<DeviceState>((set, get) => ({
   },
 
   createPairCode: async (input) => {
+    const t0 = Date.now()
     try {
       const code = await api.createDevicePairCode({
         name: input?.name,
@@ -89,8 +117,17 @@ export const useDevices = create<DeviceState>((set, get) => ({
         // 空串不发（JSON 里带 workspace_id:'' 会被服务端当作「不指定」，但省掉更干净）
         workspace_id: input?.workspaceId || undefined,
       })
-      // 新码必须清空旧状态：否则上一把码的 consumed 会被误挂在新码上。
-      set({ pairCode: code, pairCodeStatus: null, error: '', pairTTLSec: code.ttl_s || get().pairTTLSec })
+      const t1 = Date.now()
+      // 用签发响应校准偏移：它同时给出服务端时刻与准确的 TTL 起点，
+      // 是整条链路上**唯一**能让倒计时立刻对齐服务端的时机。
+      const skew = estimateSkew(code.server_now, t0, t1)
+      set({
+        pairCode: code,
+        pairCodeStatus: null,
+        error: '',
+        pairTTLSec: code.ttl_s || get().pairTTLSec,
+        ...(skew === null ? {} : { clockSkewMs: skew }),
+      })
       return code
     } catch (e) {
       set({ error: deviceErrorText(e) })
@@ -101,12 +138,20 @@ export const useDevices = create<DeviceState>((set, get) => ({
   refreshPairCodeStatus: async () => {
     const code = get().pairCode
     if (!code) return null
+    const t0 = Date.now()
     try {
       const st = await api.getDevicePairCodeStatus(code.code)
+      const t1 = Date.now()
       // 竞态防护：请求期间用户可能已重新生成/收起，此时结果属于旧码，直接丢弃。
       if (get().pairCode?.code !== code.code) return null
       const prev = get().pairCodeStatus?.status
-      set({ pairCodeStatus: st })
+      const skew = estimateSkew(st.server_now, t0, t1)
+      set({
+        pairCodeStatus: st,
+        // 每次轮询都顺带刷新偏移：浏览器休眠唤醒、系统改时间后偏移会变，
+        // 不定期重算就会让倒计时重新漂走。缺字段时保持原值（不清零）。
+        ...(skew === null ? {} : { clockSkewMs: skew }),
+      })
       // 端侧刚接入 → 列表立刻补上，避免用户还得手动刷新才看到新设备。
       // 只在「首次观测到 consumed」时拉一次，不随每次轮询重复打接口。
       if (st.status === 'consumed' && prev !== 'consumed') {

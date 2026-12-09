@@ -241,6 +241,18 @@ type PairCodeView struct {
 	// 回传给前端是为了让管理端在码卡片上显示「配对后将绑定到 X」——用户需要
 	// 在端侧输码之前确认这件事，否则只能事后去工作空间面板猜发生了什么。
 	WorkspaceID string `json:"workspace_id,omitempty"`
+	// ServerNow 服务端签发时刻（Unix 毫秒）。
+	//
+	// 为什么必须下发：`expires_at` 是**服务端时钟**，而控制台倒计时用的是浏览器
+	// 的 `Date.now()`（客户端时钟）。两者基准不同，客户端快几十秒就会把仍在有效期的
+	// 码显示成「已过期」，慢几十秒则会显示「还有 Ns」而端侧其实已经换不了码。
+	// 前端据此估算时钟偏移（服务端时间 - 本机时间），倒计时在服务端时间轴上算，
+	// 从而与 status 判定严格同一基准。
+	//
+	// 🚨 时间源必须是 s.pairCodes.Now()（与 status 判定同源，见 device/paircode.go:161-164），
+	// **不得**改用 time.Now()/nowMillis()：一旦测试注入时钟或 TTL 逻辑换时钟，
+	// 两者就会漂移出「status=pending 却已过 expires_at」的自相矛盾。
+	ServerNow int64 `json:"server_now"`
 }
 
 // IssuePairCode 生成 6 位配对码（TTL 120s，一次性消费）。
@@ -283,6 +295,8 @@ func (s *DeviceService) IssuePairCode(ctx context.Context, userID, deviceName st
 		DeviceName:  pc.DeviceName,
 		DeviceKind:  pc.DeviceKind,
 		WorkspaceID: wsID,
+		// 与 status 判定同一时间源（见字段注释的 🚨）。
+		ServerNow: s.pairCodes.Now(),
 	}, nil
 }
 
@@ -336,6 +350,12 @@ type PairCodeStatusView struct {
 	Status    string `json:"status"` // pending / consumed / expired
 	TTLSec    int    `json:"ttl_s"`
 	ExpiresAt int64  `json:"expires_at"`
+	// ServerNow 服务端**判定本次 status 时**所用的时刻（Unix 毫秒）。
+	//
+	// 与 status 同源同刻：它取的就是 PairCodeStatus 里那个用于比较 expires_at 的
+	// `now`，因此前端可无条件信任「server_now < expires_at ⇒ 此刻确实未过期」。
+	// 客户端时钟偏移不再污染结论 —— 这正是「本机时钟快 → 界面误报已过期」的修法。
+	ServerNow int64 `json:"server_now"`
 	// ConsumedAt 兑换时刻（Unix 毫秒），仅 status=consumed 时出现。
 	ConsumedAt *int64 `json:"consumed_at,omitempty"`
 }
@@ -378,10 +398,13 @@ func (s *DeviceService) PairCodeStatus(ctx context.Context, userID, code string)
 		status = PairCodeStatusExpired
 	}
 	return &PairCodeStatusView{
-		Code:       pc.Code,
-		Status:     status,
-		TTLSec:     int(s.pairCodes.TTL() / time.Second),
-		ExpiresAt:  pc.ExpiresAt,
+		Code:      pc.Code,
+		Status:    status,
+		TTLSec:    int(s.pairCodes.TTL() / time.Second),
+		ExpiresAt: pc.ExpiresAt,
+		// 复用上面判定 status 用的同一个 now，绝不二次取时：
+		// 否则会出现「status=pending 而 server_now 已越过 expires_at」的自相矛盾。
+		ServerNow:  now,
 		ConsumedAt: consumedAt,
 	}, nil
 }

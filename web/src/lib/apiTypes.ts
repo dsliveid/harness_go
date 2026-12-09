@@ -1110,6 +1110,15 @@ export interface PairCodeDTO {
    * 只能拿到一个空的 ws-<新deviceID>，原空间的会话/项目全部失联。
    */
   workspace_id?: string;
+  /**
+   * 服务端**签发时刻**（Unix 毫秒）。
+   *
+   * 🚨 `expires_at` 是服务端时钟，倒计时却跑在浏览器时钟上。两者基准不同，
+   * 客户端快几十秒就会把仍在有效期的码显示成「已过期」（本字段就是为此而生）。
+   * 用法：`clockSkewMs = server_now - 本机时间`，再在服务端时间轴上算剩余秒数。
+   * 可选：旧服务端不下发时按偏移 0 处理（行为与历史逐字节一致）。
+   */
+  server_now?: number;
 }
 
 /**
@@ -1129,6 +1138,14 @@ export interface PairCodeStatusDTO {
   expires_at: number;
   /** 兑换时刻（Unix 毫秒），仅 status='consumed' 时出现 */
   consumed_at?: number;
+  /**
+   * 服务端**判定本次 status 时所用的时刻**（Unix 毫秒），与 `status` 同源同刻。
+   *
+   * 只要它 < `expires_at`，就说明服务端认为此刻仍有效 —— 前端可无条件信任，
+   * 绝不能再叠加本机时钟去「推翻」这个结论。
+   * 可选：旧服务端不下发时按偏移 0 处理。
+   */
+  server_now?: number;
 }
 
 /** 配对成功结果：device_token 明文仅此一次返回（服务端只存 sha256）。 */

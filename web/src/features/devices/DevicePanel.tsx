@@ -19,6 +19,25 @@ function kindForDevice(kind: string): string | null {
   }
 }
 
+/**
+ * 工作空间类型 → 设备形态（kindForDevice 的逆映射；server 无对应设备形态）。
+ *
+ * 用途：用户只选了「绑定到哪个空间」却没选设备形态时，把形态补上。
+ * 缺了它会出现一个**静默失败**：签发的码不带 kind → 服务端在签发时跳过形态校验
+ * （device_service.go:310 的 `if kind.Valid()`）→ 码照常生成、卡片照常显示
+ * 「将绑定到 X」，但端侧配对时上报真实形态，`claimPairCodeWorkspace` 判定形态
+ * 不匹配后**只记 warn 并降级为自动新建空间**（device_service.go:531-534），
+ * 用户会以为绑定成功，实际拿到的是一个空的 ws-<新deviceID>，原空间会话/项目全失联。
+ */
+function deviceKindForWorkspace(kind: string): DeviceKind | null {
+  switch (kind) {
+    case 'desktop': return 'desktop'
+    case 'mobile': return 'mobile'
+    case 'browser': return 'browser'
+    default: return null // server：内置空间恒不参与候选，防御性返回 null
+  }
+}
+
 const KIND_META: Record<DeviceKind, { label: string; icon: ReactNode }> = {
   desktop: { label: '桌面端', icon: <Monitor size={13} className="text-emerald-400 shrink-0" /> },
   tablet: { label: '平板', icon: <Smartphone size={13} className="text-purple-400 shrink-0" /> },
@@ -54,7 +73,7 @@ function StatusBadge({ status }: { status: DeviceDTO['status'] }) {
 
 /** 配对码倒计时（TTL 默认 120s；服务端一次性消费，过期即失效） */
 function PairCodeCard() {
-  const { pairCode, pairCodeStatus, createPairCode, refreshPairCodeStatus, clearPairCode, pairTTLSec, error } =
+  const { pairCode, pairCodeStatus, createPairCode, refreshPairCodeStatus, clearPairCode, pairTTLSec, clockSkewMs, error } =
     useDevices()
   const { workspaces, loadWorkspaces } = useSessions()
   const { toast } = useUI()
@@ -125,10 +144,51 @@ function PairCodeCard() {
   }, [pairCode?.code, pairCodeStatus?.status, refreshPairCodeStatus])
 
   const expiresAt = pairCodeStatus?.expires_at ?? pairCode?.expires_at ?? 0
-  const left = pairCode ? Math.max(0, Math.ceil((expiresAt - now) / 1000)) : 0
+  /**
+   * 倒计时必须跑在**服务端时间轴**上：`now` 是本机时钟，`expires_at` 是服务端时钟，
+   * 直接相减会把两台机器的时钟差算成剩余时间 —— 本机快 10 分钟就等于「码已过期」。
+   * `clockSkewMs = 服务端时间 - 本机时间`（由 store 用响应里的 server_now 估算），
+   * 补上它之后 `Math.ceil((expiresAt - serverNow)/1000)` 才是真实剩余秒数。
+   */
+  const serverNow = now + clockSkewMs
+  const rawLeft = pairCode ? Math.max(0, Math.ceil((expiresAt - serverNow) / 1000)) : 0
   const consumed = pairCodeStatus?.status === 'consumed'
-  const expired = !consumed && (pairCodeStatus?.status === 'expired' || (Boolean(pairCode) && left <= 0))
+  /**
+   * 剩余秒数的显示值。
+   *
+   * 服务端已确认 `pending` 时，即便本地估算归零也**至少显示 1s**：
+   * 那点残余偏差来自网络延迟与时钟抖动（偏移本身是估算值），
+   * 而「0s 后失效」会被读成「码已经废了」，比不精确更伤。
+   * 真正的失效时刻由服务端 status 决定，不靠这个数字。
+   */
+  const left = pairCodeStatus?.status === 'pending' ? Math.max(1, rawLeft) : rawLeft
+  /**
+   * 过期判定（顺序即优先级，改动前务必读完）：
+   *
+   * 1. consumed → 永不算过期（它是更晚的终态，已换过码不该再显示「已过期」）；
+   * 2. **已拿到服务端 status → 只信它**。服务端说 pending 就是 pending，
+   *    绝不允许本地估算的 `left <= 0` 推翻 —— 这正是「界面报过期、实际没过期」
+   *    的元凶：旧代码在此处无条件叠加 `left <= 0`，客户端时钟一快就误报；
+   * 3. 仅在尚未拿到 status（首次轮询返回前）才用本地估算兜底。
+   */
+  const expired = consumed
+    ? false
+    : pairCodeStatus
+      ? pairCodeStatus.status === 'expired'
+      : Boolean(pairCode) && left <= 0
   const dead = consumed || expired
+
+  /**
+   * 本码兑换后将绑定的空间名（以**服务端回传的 workspace_id** 为准，非本地选择态）。
+   *
+   * 为什么不读 targetWsId：用户在生成码之后可能又改了下拉（或切形态导致候选被筛掉
+   * 而自动清空），那时卡片必须展示「这张码实际会绑定到哪」，而不是输入框当前值 ——
+   * 两者不一致正是「我明明选了空间，配对完却新建了空空间」的观感来源。
+   * 空间名查不到（列表未加载/已被删）时退化展示 ID，绝不隐藏这条关键信息。
+   */
+  const issuedWsName = pairCode?.workspace_id
+    ? workspaces.find((w) => w.id === pairCode.workspace_id)?.name || pairCode.workspace_id
+    : ''
 
   const onIssue = async () => {
     setBusy(true)
@@ -199,7 +259,18 @@ function PairCodeCard() {
         <select
           className={cn(inputCls, 'sm:max-w-[200px]')}
           value={targetWsId}
-          onChange={(e) => setTargetWsId(e.target.value)}
+          onChange={(e) => {
+            const id = e.target.value
+            setTargetWsId(id)
+            // 只选了空间、还没选形态时，用**空间类型回填设备形态**。
+            // 不回填的后果是静默失败：码不带 kind → 服务端签发时跳过形态校验 →
+            // 端侧配对时认领发现不匹配 → 降级自动新建（用户以为绑定成功）。
+            if (id && !hintKind) {
+              const ws = workspaces.find((w) => w.id === id)
+              const k = ws ? deviceKindForWorkspace(ws.kind) : null
+              if (k) setHintKind(k)
+            }
+          }}
           title="可选：配对成功后把这台设备绑定到该工作空间（保留其会话与项目）"
         >
           <option value="">空间：自动新建</option>
@@ -239,6 +310,24 @@ function PairCodeCard() {
             <Copy size={12} className="mr-1" />复制
           </Button>
           <Button variant="ghost" onClick={clearPairCode}>收起</Button>
+        </div>
+      )}
+
+      {/* 本码的绑定去向：必须挂在码卡片上，而不是只写在输入框旁边。
+          用户在端侧输码前要能确认「这张码会把设备接管到哪个空间」，
+          否则只能事后去工作空间面板猜发生了什么（服务端 PairCodeView 回传
+          workspace_id 的唯一消费点就是这里）。 */}
+      {pairCode && !dead && (
+        <div className="text-[11.5px] leading-relaxed">
+          {issuedWsName ? (
+            <span className="text-inkdim">
+              配对后将绑定到
+              <span className="text-accent font-medium"> {issuedWsName}</span>
+              <span className="text-inkfaint">（其会话与项目全部保留）</span>
+            </span>
+          ) : (
+            <span className="text-inkfaint">配对后将自动为本设备新建一个空工作空间</span>
+          )}
         </div>
       )}
 
