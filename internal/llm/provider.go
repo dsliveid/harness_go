@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // Role 消息角色（与 provider 协议对齐的最小集合）。
@@ -151,6 +152,55 @@ func (e *Error) Error() string {
 
 // Unwrap 保留底层原因。
 func (e *Error) Unwrap() error { return e.cause }
+
+// detailMaxRunes 底层原因在排障文案里的最大长度。
+//
+// `cause` 来自 `bufio.Scanner` / `net` 层，正常情况下只有几十字节（`unexpected EOF`、
+// `connection reset by peer`、`token too long`）。设上限只为防御异常实现塞入超长文本，
+// 不是为了裁剪正常原因 —— 裁掉就等于又回到「看不出为什么」。
+const detailMaxRunes = 300
+
+// Detail 返回**面向排障**的文案：稳定人话前缀 + 底层原因。
+//
+// ## 为什么必须单独留一个方法，而不直接改 Message
+//
+// `Message` 会透传到前端 `error_message` 与 `runs` 表投影，必须是稳定的人话
+// （见本结构体 `UpstreamBody` 字段的注释）。但底层原因是网络/解析层的短诊断，
+// 与「原始响应报文」性质不同：前者几十字节且高度可读，后者可能是 HTML 错误页。
+//
+// ## 不带上 cause 的后果（2026-12 实测）
+//
+// SSE 流中断时 `scanner.Err()` 的真实原因被 `WrapError` 存进 `cause`，而调用链
+// 只取 `Message` → 用户与模型都只看到「读取流失败」，无法区分：
+//   - 上游断连（`unexpected EOF`）→ 重试即可
+//   - 单行超 1MB（`token too long`）→ 要改读取上限，重试无用
+//   - 中间设备掐断长静默连接（`connection reset by peer`）→ 要调 keepalive
+//
+// 无 cause 时退回 Message，保证既有断言与前端文案零变化。
+func (e *Error) Detail() string {
+	if e == nil {
+		return ""
+	}
+	if e.cause == nil {
+		return e.Message
+	}
+	cause := strings.TrimSpace(e.cause.Error())
+	if cause == "" {
+		return e.Message
+	}
+	// 去重：有些底层错误本身就是同一个句子的包装（`... : 读取流失败`），
+	// 重复拼接会让文案变成「读取流失败（读取流失败）」。
+	if cause == e.Message || strings.Contains(e.Message, cause) {
+		return e.Message
+	}
+	if r := []rune(cause); len(r) > detailMaxRunes {
+		cause = string(r[:detailMaxRunes]) + "…"
+	}
+	if e.Message == "" {
+		return cause
+	}
+	return e.Message + "（" + cause + "）"
+}
 
 // Retryable 是否值得重试。
 func (e *Error) Retryable() bool {

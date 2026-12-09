@@ -702,6 +702,12 @@ func (e *Engine) loop(ctx context.Context, sdb SessionDB, req RunRequest, usage 
 				if overLimit {
 					toolMsg.Content += toolFailureWarning(tc.Name, n)
 				}
+				// 根因聚合（2026-12 事故 d9763577）：同一错误码换工具名重试会绕过
+				// 按工具名的计数。这里按根因前缀跨工具累计，达阈值注入「换策略」提示。
+				// 与上面按工具名的分支**并存**（互不取代），既有语义零变更。
+				if agg, prefix, aggN := tools.recordRootCause(tc.Name, toolMsg.Content); agg {
+					toolMsg.Content += toolRootCauseWarning(prefix, aggN, tools.rootCauseTools[prefix])
+				}
 			} else {
 				tools.recordSuccess(tc.Name)
 			}
@@ -948,6 +954,25 @@ func messageUsageJSON(out streamOutcome) json.RawMessage {
 	return raw
 }
 
+// streamMaxRetries 流**读取阶段**的最大重试次数。
+//
+// 为什么必须有这一层：`doWithRetry`（openai_compat.go）只包住「建连 + 状态码」，
+// 一旦返回 200、流交给上层，此后 `Recv()` 的任何中断都直接判 Run failed ——
+// 而 `ErrKindNetwork.Retryable()` 明明返回 true。2026-12 实测事故（会话 d9763577
+// 收尾轮）就是这种形态：全部工具调用成功，最后一条 SSE 读到一半断开，整个 Run 作废。
+//
+// 取 1（而非 3）：流阶段重试要重发整轮请求（含全部历史），代价远高于建连重试；
+// 一次抖动用一次重试兜住即可，连续两次都断说明不是抖动，再试只是浪费 token。
+const streamMaxRetries = 1
+
+// streamRetryBackoff 流阶段重试前的等待。
+//
+// 比建连退避略长：流中断常伴随上游连接池未及时释放，立即重连容易再次失败。
+//
+// 设为 var 而非 const，唯一目的是让测试注入零延迟（否则每个重试用例都要真等 800ms，
+// 会让 `go test ./...` 明显变慢）；生产代码**不得**修改它。
+var streamRetryBackoff = 800 * time.Millisecond
+
 // streamOnce 执行一轮模型调用并消费流。
 // 返回的 status 非空表示异常终态（cancelled/failed）。
 func (e *Engine) streamOnce(ctx context.Context, req RunRequest, provider llm.Provider, res prompt.BuildResult) (
@@ -961,25 +986,11 @@ func (e *Engine) streamOnce(ctx context.Context, req RunRequest, provider llm.Pr
 		payloadJSON = marshalForTrace(res.Request)
 	}
 
-	stream, err := provider.ChatStream(ctx, res.Request)
-	if err != nil {
-		if ctx.Err() != nil {
-			e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "cancelled", "context_canceled", "")
-			return out, model.RunCancelled, "context_canceled", "", 0
-		}
-		le := llm.AsError(err)
-		e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "error", string(le.Kind), le.Message)
-		return out, model.RunFailed, string(le.Kind), le.Message, 0
-	}
-	defer func() { _ = stream.Close() }()
-
 	var content strings.Builder
 	var reasoning strings.Builder
 	msgID := newID()
-	e.publish(req.RunID, events.TypeMessageStart, map[string]any{
-		"message_id": msgID,
-		"role":       string(model.RoleAssistant),
-	})
+	// 🚨 MessageStart 只发一次：流阶段重试会重建连接，但前端不该出现两条助手消息。
+	startPublished := false
 
 	type acc struct {
 		id   string
@@ -988,64 +999,121 @@ func (e *Engine) streamOnce(ctx context.Context, req RunRequest, provider llm.Pr
 	}
 	accs := make(map[int]*acc)
 
-	for {
-		ch, rErr := stream.Recv()
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
+	// 外层：每次迭代是一条**新的** SSE 连接（首次 + 最多 streamMaxRetries 次重连）。
+	for attempt := 0; ; attempt++ {
+		stream, err := provider.ChatStream(ctx, res.Request)
+		if err != nil {
 			if ctx.Err() != nil {
 				e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "cancelled", "context_canceled", "")
+				return out, model.RunCancelled, "context_canceled", "", 0
+			}
+			le := llm.AsError(err)
+			// 建连阶段的抖动已由 `doWithRetry` 内部消化，此处不再重试（否则退避会叠成平方级）。
+			e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "error", string(le.Kind), le.Detail())
+			return out, model.RunFailed, string(le.Kind), le.Detail(), 0
+		}
+
+		if !startPublished {
+			e.publish(req.RunID, events.TypeMessageStart, map[string]any{
+				"message_id": msgID,
+				"role":       string(model.RoleAssistant),
+			})
+			startPublished = true
+		}
+
+		// 消费**本条**连接上的流。recvErr 为 nil 表示正常读完（io.EOF）。
+		var recvErr error
+		for {
+			ch, rErr := stream.Recv()
+			if rErr == io.EOF {
+				break
+			}
+			if rErr != nil {
+				recvErr = rErr
+				break
+			}
+			// 首次收到任何增量（正文/思考/工具调用）即记 TTFT
+			if firstTokenAt == 0 && (ch.Delta != "" || ch.Reasoning != "" || ch.ToolCall != nil) {
+				firstTokenAt = e.now()
+			}
+			if ch.Delta != "" {
+				content.WriteString(ch.Delta)
+				// delta 只发事件，不落库（ADR-003）
+				e.publish(req.RunID, events.TypeMessageDelta, map[string]any{
+					"message_id": msgID,
+					"delta":      ch.Delta,
+				})
+			}
+			if ch.Reasoning != "" {
+				// 思考过程增量：与 delta 同语义只发事件不落库（最终整段落库于 assistant 消息）
+				reasoning.WriteString(ch.Reasoning)
+				e.publish(req.RunID, events.TypeMessageReasoning, map[string]any{
+					"message_id": msgID,
+					"delta":      ch.Reasoning,
+				})
+			}
+			if ch.Usage != nil {
+				tokens += int64(ch.Usage.TotalTokens)
+				out.promptTokens += int64(ch.Usage.PromptTokens)
+				out.completionTokens += int64(ch.Usage.CompletionTokens)
+				out.cachedTokens += int64(ch.Usage.CachedTokens)
+				// 任一段 usage 被标记为估算值，则整次调用按估算记账（不掩盖）
+				if ch.Usage.Estimated {
+					out.estimated = true
+				}
+			}
+			if ch.ToolCall != nil {
+				a, ok := accs[ch.ToolCall.Index]
+				if !ok {
+					a = &acc{}
+					accs[ch.ToolCall.Index] = a
+				}
+				if ch.ToolCall.ID != "" {
+					a.id = ch.ToolCall.ID
+				}
+				if ch.ToolCall.Name != "" {
+					a.name = ch.ToolCall.Name
+				}
+				a.args.WriteString(ch.ToolCall.ArgumentsDelta)
+			}
+		}
+		_ = stream.Close()
+
+		if recvErr == nil {
+			break // 正常读完
+		}
+		if ctx.Err() != nil {
+			e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "cancelled", "context_canceled", "")
+			return out, model.RunCancelled, "context_canceled", "", tokens
+		}
+
+		le := llm.AsError(recvErr)
+		// 🔴 重试的三条前置条件，缺一不可：
+		//   ① 还有重试额度；
+		//   ② 分类可重试（network / server_error / rate_limited / timeout）；
+		//   ③ **本次连接尚未产出任何增量**。
+		//
+		// ③ 是最关键的一条：一旦发过 delta / reasoning / tool_call 事件，前端已经有
+		// 可见内容，重连会让用户看到重复文本、并可能让工具被调用两次。
+		// 这种情况宁可直接失败并保留已收到的部分结果 —— 与「静默重来」相比，
+		// 用户至少知道发生了什么、可以自己重发。
+		//
+		// 首 token 超时虽是 Retryable，但重试只会再等一个完整超时周期且大概率再超时，
+		// 故排除（它有自己的错误码，前端可提示用户换模型/缩短上下文）。
+		if attempt < streamMaxRetries &&
+			le.Retryable() && le.Kind != llm.ErrKindFirstToken &&
+			content.Len() == 0 && reasoning.Len() == 0 && len(accs) == 0 {
+			select {
+			case <-ctx.Done():
+				e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "cancelled", "context_canceled", "")
 				return out, model.RunCancelled, "context_canceled", "", tokens
+			case <-time.After(streamRetryBackoff):
 			}
-			le := llm.AsError(rErr)
-			e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "error", string(le.Kind), le.Message)
-			return out, model.RunFailed, string(le.Kind), le.Message, tokens
+			continue
 		}
-		// 首次收到任何增量（正文/思考/工具调用）即记 TTFT
-		if firstTokenAt == 0 && (ch.Delta != "" || ch.Reasoning != "" || ch.ToolCall != nil) {
-			firstTokenAt = e.now()
-		}
-		if ch.Delta != "" {
-			content.WriteString(ch.Delta)
-			// delta 只发事件，不落库（ADR-003）
-			e.publish(req.RunID, events.TypeMessageDelta, map[string]any{
-				"message_id": msgID,
-				"delta":      ch.Delta,
-			})
-		}
-		if ch.Reasoning != "" {
-			// 思考过程增量：与 delta 同语义只发事件不落库（最终整段落库于 assistant 消息）
-			reasoning.WriteString(ch.Reasoning)
-			e.publish(req.RunID, events.TypeMessageReasoning, map[string]any{
-				"message_id": msgID,
-				"delta":      ch.Reasoning,
-			})
-		}
-		if ch.Usage != nil {
-			tokens += int64(ch.Usage.TotalTokens)
-			out.promptTokens += int64(ch.Usage.PromptTokens)
-			out.completionTokens += int64(ch.Usage.CompletionTokens)
-			out.cachedTokens += int64(ch.Usage.CachedTokens)
-			// 任一段 usage 被标记为估算值，则整次调用按估算记账（不掩盖）
-			if ch.Usage.Estimated {
-				out.estimated = true
-			}
-		}
-		if ch.ToolCall != nil {
-			a, ok := accs[ch.ToolCall.Index]
-			if !ok {
-				a = &acc{}
-				accs[ch.ToolCall.Index] = a
-			}
-			if ch.ToolCall.ID != "" {
-				a.id = ch.ToolCall.ID
-			}
-			if ch.ToolCall.Name != "" {
-				a.name = ch.ToolCall.Name
-			}
-			a.args.WriteString(ch.ToolCall.ArgumentsDelta)
-		}
+
+		e.recordLLMTrace(ctx, req, provider, res, startedAt, firstTokenAt, payloadJSON, out, tokens, "error", string(le.Kind), le.Detail())
+		return out, model.RunFailed, string(le.Kind), le.Detail(), tokens
 	}
 
 	out.content = content.String()
