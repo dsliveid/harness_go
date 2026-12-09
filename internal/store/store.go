@@ -28,11 +28,31 @@ func NowMillis() int64 { return time.Now().UnixMilli() }
 // dsn 构造带统一 PRAGMA 的 SQLite DSN。
 //
 // auto_vacuum 必须在建表前生效，因此放在 DSN 而非建表后 PRAGMA。
+//
+// ## 🔴 为什么必须有 `_txlock=immediate`（2026-12 实测事故，勿删）
+//
+// 驱动默认 `_txlock=deferred`：`BEGIN` 不拿任何锁，直到第一条语句才拿 SHARED 读锁。
+// 于是「先 SELECT 再 UPDATE」的事务（本包大量存在，如 `LeaseRepo.Acquire`
+// 的读-改-写）会走**锁升级**路径：SHARED → RESERVED。
+//
+// SQLite 在**锁升级**这条路径上**故意不应用 busy_timeout**（防两个事务互相持读锁
+// 又都想升级而死锁），直接返回 `SQLITE_BUSY`。后果：`busy_timeout(5000)` 看似配了
+// 超时，实际对读-改-写事务完全无效。
+//
+// 实测现象（会话 d9763577「发送继续」）：
+//
+//	agent.lease_renew_failed: store: 更新会话租约失败: database is locked (5) (SQLITE_BUSY)
+//
+// 复现结论（同构并发两写者，各 5 轮）：deferred 失败 10 次，immediate **0 次**。
+//
+// `immediate` 让 `BEGIN` 直接拿 RESERVED，把「半路升级」变成「开始就排队等」，
+// busy_timeout 因此正常生效。代价可忽略：SQLite 本就只允许一个写者，
+// 而 WAL 下的只读事务走快照，不会被 BEGIN IMMEDIATE 阻塞。
 func dsn(path string) string {
 	return fmt.Sprintf(
-		"file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"+
-			"&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"+
-			"&_pragma=auto_vacuum(INCREMENTAL)",
+		"file:%s?_pragma=busy_timeout(5000)&_txlock=immediate"+
+			"&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"+
+			"&_pragma=foreign_keys(ON)&_pragma=auto_vacuum(INCREMENTAL)",
 		filepath.ToSlash(path),
 	)
 }
