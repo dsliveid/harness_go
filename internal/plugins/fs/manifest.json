@@ -57,6 +57,14 @@
       "risk": "readonly"
     },
     {
+      "name": "delete_file",
+      "description": "删除工作区内的单个文件（不支持删除目录，也不递归）。删除前会自动落快照以便回滚。用于清理临时文件、删除废弃文件、完成移动语义（移动=复制+删除）。删除不可逆，调用前请确认目标正确。",
+      "schema_json": {"type":"object","properties":{"path":{"type":"string","description":"相对于工作区的文件路径（必须是文件，不能是目录）"}},"required":["path"]},
+      "tier": "core",
+      "executor": "any",
+      "risk": "write"
+    },
+    {
       "name": "file_outline",
       "description": "提取代码文件的结构骨架与大纲（包含类、结构体、接口、枚举、函数签名及起始行号），过滤具体实现细节。在深入阅读代码前优先用它获取全局地图。",
       "schema_json": {"type":"object","properties":{"path":{"type":"string","description":"相对于工作区的文件路径"}},"required":["path"]},

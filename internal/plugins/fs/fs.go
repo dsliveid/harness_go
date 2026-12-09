@@ -222,6 +222,68 @@ func registerAfterSnapshot(ctx context.Context, host toolapi.Host, path, beforeI
 	return map[string]any{"before": beforeID, "after": after.ID}, ""
 }
 
+// invokeDeleteFile 删除工作区内的**单个文件**（2026-12 新增）。
+//
+// ## 为什么必须显式区分「文件」与「目录」
+//
+// `toolapi.Workspace.Remove` 的底层实现是 `os.RemoveAll` —— 它会**递归删除**
+// 整个目录树。若直接把用户/模型给的路径交给它，一条指令就能清空工作区，
+// 而模型的输入是不可信的（提示注入、路径拼错、幻觉路径都可能导致误删）。
+//
+// 因此本函数在调用 Remove **之前**先 `Stat`，把目录挡在外面：
+//   - 目标不存在 → 明确报错（删除不存在的文件是调用方错误）；
+//   - 目标是目录 → 明确拒绝（要删目录请让用户手工处理，不进自动化链路）。
+//
+// ## 为什么删除前要落快照
+//
+// 删除是**不可逆**的：`write_file` 还能靠覆盖前内容回滚，删除一旦落盘，
+// 原内容就没了。故沿用 S10 铁律「先快照后落盘」—— 快照失败则拒绝删除，
+// 宁可删不掉也不能删了没法救。
+func invokeDeleteFile(ctx context.Context, host toolapi.Host, call *toolapi.Call) (*toolapi.Result, error) {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if err := pluginkit.DecodeArgs(call.Args, &args); err != nil {
+		return pluginkit.ErrorResult("delete_file: %v", err), nil
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return pluginkit.ErrorResult("delete_file: path 不能为空"), nil
+	}
+	ws := host.Workspace()
+
+	// ① 先确认目标存在且是普通文件。
+	//
+	// 顺序不可颠倒：必须在 Remove 之前判类型。若先 Remove 再判，递归删除
+	// 已经发生，报错也来不及了。
+	entry, statErr := ws.Stat(ctx, args.Path)
+	if statErr != nil {
+		return pluginkit.ErrorResult("delete_file: 目标不存在或不可访问 %s: %v", args.Path, statErr), nil
+	}
+	if entry.IsDir {
+		// 🔴 绝不递归删除目录：那等于把「清空工作区」的能力交给不可信的模型输入。
+		return pluginkit.ErrorResult(
+			"delete_file: %s 是目录，本工具只删单个文件、不递归删除目录。"+
+				"如需清理目录内容请逐个删除其中文件，或由用户手工处理", args.Path), nil
+	}
+
+	// ② 删除前落锚点快照（失败即拒绝删除）。
+	before, eRes := anchorSnapshots(ctx, host, "delete_file", args.Path)
+	if eRes != nil {
+		return eRes, nil
+	}
+
+	// ③ 执行删除。
+	if err := ws.Remove(ctx, args.Path); err != nil {
+		return pluginkit.ErrorResult("delete_file: 删除 %s 失败: %v", args.Path, err), nil
+	}
+
+	content := fmt.Sprintf("已删除 %s（快照 %s，可回滚）", args.Path, before.ID)
+	return pluginkit.DataResult(content, map[string]any{
+		"path":     args.Path,
+		"snapshot": before.ID,
+	}), nil
+}
+
 // invokeWriteFile 写入（创建或覆盖）+ diff。
 func invokeWriteFile(ctx context.Context, host toolapi.Host, call *toolapi.Call) (*toolapi.Result, error) {
 	var args struct {

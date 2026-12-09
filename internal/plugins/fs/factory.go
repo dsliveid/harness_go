@@ -32,6 +32,7 @@ func Factory() toolapi.Factory {
 				"list_dir":     invokeListDir,
 				"write_file":   invokeWriteFile,
 				"edit_file":    invokeEditFile,
+				"delete_file":  invokeDeleteFile,
 				"glob":         invokeGlob,
 				"grep":         invokeGrep,
 				"file_outline": invokeFileOutline,
