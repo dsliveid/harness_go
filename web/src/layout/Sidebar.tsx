@@ -157,8 +157,24 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
     title: '新建项目',
     confirmText: '创建',
     fields: [
-      { key: 'name', label: '项目名称', value: '', placeholder: '如 harness_go' },
-      { key: 'path', label: '工作区目录（可选）', value: '', placeholder: '点「浏览」选择，或直接粘贴路径', hint: dirHost.canBrowse ? (dirHost.lockNote ?? `将在此工作区（${wsHostLabel}）中定位目录`) : dirHost.reason },
+      // 🚨 「工作区目录」**必须保持必填**：它是项目名兜底的唯一来源。
+      // 名称可留空的前提正是「目录一定存在」，否则没有目录可取名，
+      // 落出的项目既无名字也无路径 —— 等于凭空造一个空壳项目。
+      {
+        key: 'name',
+        label: '项目名称（可选）',
+        value: '',
+        placeholder: '留空则使用目录名称',
+        hint: '留空时自动取「工作区目录」的目录名作为项目名称',
+        optional: true,
+      },
+      {
+        key: 'path',
+        label: '工作区目录',
+        value: '',
+        placeholder: '点「浏览」选择，或直接粘贴路径',
+        hint: dirHost.canBrowse ? (dirHost.lockNote ?? `将在此工作区（${wsHostLabel}）中定位目录`) : dirHost.reason,
+      },
     ],
     // 目录可视化选择：宿主由**当前工作空间**严格派生，切到哪个空间就只能选那个空间的目录，
     // 且**不提供 host 切换入口**（DirectoryPicker 无切换 UI，host 仅由调用方传入）。
@@ -172,10 +188,14 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       // 就无条件弹成功，而 store 的失败分支又会弹失败 —— 服务端一拒（桌面端被误判成
       // 移动端 403 时）就是「已创建 + 创建失败」双提示，且项目实际不存在。
       // 现在：成功单独提示；失败由 store 统一提示并 reject，这里静默吞掉即可。
-      const name = v.name.trim()
       setPrompt(null)
       void createProject(v.name, v.path ?? '')
-        .then(() => toast('success', `项目「${name}」已创建`))
+        .then((id) => {
+          // 名称留空时服务端会回落成目录名，因此**不能回显用户输入**（那是空串），
+          // 必须从落库结果里取真实项目名；取不到再退化为路径原文。
+          const real = useSessions.getState().projects.find((x) => x.id === id)?.name
+          toast('success', `项目「${real || v.path || '未命名'}」已创建`)
+        })
         .catch(() => {
           /* 失败提示已由 sessionStore.createProject 统一给出，此处不重复 */
         })

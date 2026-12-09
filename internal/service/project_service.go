@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 
 	"harness-go/internal/apperr"
@@ -40,7 +39,14 @@ func (s *ProjectService) Create(ctx context.Context, name, path, defaultAccessMo
 	name = strings.TrimSpace(name)
 	path = strings.TrimSpace(path)
 	if name == "" && path != "" {
-		name = filepath.Base(path)
+		// 名称留空 → 用目录名兜底（用户点「浏览」选完目录即可直接创建，
+		// 不必再手打一遍目录名）。
+		//
+		// 🚨 这里**不能用 filepath.Base**：服务端可能跑在 Linux，而客户端下发的
+		// 是 Windows 反斜杠路径（`D:\work\proj`），filepath.Base 在 Linux 上认不出
+		// 反斜杠分隔符，会把整条路径当成一个目录名，落出 `项目名 = D:\work\proj`。
+		// 必须同时认 `/` 与 `\`（见 projectNameFromPath）。前端 baseNameFromPath 同口径。
+		name = projectNameFromPath(path)
 	}
 	if name == "" && path == "" {
 		return nil, invalidArg("项目名与路径不能同时为空")
@@ -162,8 +168,30 @@ func (s *ProjectService) Update(ctx context.Context, id string, in UpdateProject
 		apperr.CodeNotFound, "项目不存在")
 }
 
-// normalizePlanModeStrict 严格归一化规划模式：仅接受三个合法值，其余返回空串。
+// projectNameFromPath 从目录路径取目录名，用于「项目名称留空」时的兜底命名。
 //
+// 与前端 `baseNameFromPath`（web/src/stores/sessionStore.ts）**逐条同口径**：
+//   - 同时认 `/` 与 `\`：服务端跑 Linux、客户端下发 Windows 反斜杠路径是常态，
+//     只用 filepath.Base 会把整条 `D:\work\proj` 当成一个名字；
+//   - 先裁掉末尾分隔符：`D:\work\proj\` 应得 `proj` 而不是空串；
+//   - 纯根路径（`/`、`\\`）裁完是空串，此时退回原路径本身（`/`），
+//     与历史 `filepath.Base("/") == "/"` 行为一致 —— 否则「在根目录建项目」
+//     会因为取不到名字而误报「名称与路径不能同时为空」。
+//
+// 返回空串只发生在 path 本身为空时：调用方会继续走「名称与路径不能同时为空」的判定。
+func projectNameFromPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	cleaned := strings.TrimRight(trimmed, `/\`)
+	if cleaned == "" {
+		return trimmed
+	}
+	if i := strings.LastIndexAny(cleaned, `/\`); i >= 0 {
+		return strings.TrimSpace(cleaned[i+1:])
+	}
+	return strings.TrimSpace(cleaned)
+}
+
+// normalizePlanModeStrict 严格归一化规划模式：仅接受三个合法值，其余返回空串。
 // 与 normalizeAccessModeStrict 同口径：非法值一律由调用方以 400 拒绝，
 // 绝不静默降级成 standard —— 用户以为设了「始终先出方案」实际却是标准模式，
 // 这种静默降级比直接报错危险得多。

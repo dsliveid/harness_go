@@ -66,6 +66,26 @@ export const wsOfSession = (s: Session, projects: Project[]) =>
   ?? DEFAULT_WORKSPACE_ID
 
 /**
+ * 从目录路径取 basename，用作项目名兜底。
+ *
+ * 与**服务端同口径**：Go 侧 `ProjectService.Create` 在 name 为空时用
+ * `filepath.Base(path)` 命名，因此前端必须用同样的规则推导，否则乐观插入的那一行
+ * 会先显示与服务端不一致的名字（用户会看到「未命名项目」闪一下再变）。
+ *
+ * 必须同时认 `/` 与 `\`：Windows 客户端下发的路径是反斜杠形式，
+ * 而服务端空间下的路径是正斜杠；只看一种会在另一端取到整条路径。
+ * 末尾分隔符先裁掉（`D:\proj\` → `proj`）；纯根路径（`/`、`\`）裁完为空时
+ * **退回原路径本身**，与 Go 侧 `projectNameFromPath` / 历史 `filepath.Base("/")` 一致。
+ */
+export function baseNameFromPath(path: string): string {
+  const trimmed = path.trim()
+  const cleaned = trimmed.replace(/[/\\]+$/, '')
+  if (!cleaned) return trimmed
+  const seg = cleaned.split(/[/\\]/).pop() ?? ''
+  return seg.trim()
+}
+
+/**
  * 把输入框下方的 token 用量 / 上下文水位切到目标会话自己的账本。
  *
  * 动态 import 规避 sessionStore ↔ chatStore 的静态循环依赖（同 reloadMessages 的既有写法）。
@@ -891,10 +911,14 @@ export const useSessions = create<SessionState>((set, get) => ({
   // 现在：成功由调用方提示，失败只由本函数提示一次，绝不再出现双 toast。
   createProject: async (name, path) => {
     const id = `p-${Date.now()}`
+    const trimmedPath = path.trim()
     const p: Project = {
       id,
-      name: name.trim() || '未命名项目',
-      path: path.trim(),
+      // 名称留空 → 与**服务端同口径**回落目录名（ProjectService.Create: filepath.Base(path)）。
+      // 乐观插入的这一行必须显示创建后真正的名字，否则会先闪一下「未命名项目」
+      // 再被服务端返回值替换掉，用户还以为建错了。
+      name: name.trim() || baseNameFromPath(trimmedPath) || '未命名项目',
+      path: trimmedPath,
       workspaceId: get().activeWorkspaceId,
       // 新建项目默认「每次变更前确认」：最保守的初始值，用户可在项目设置中改为完全访问。
       defaultAccessMode: 'confirm',
