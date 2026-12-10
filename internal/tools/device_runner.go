@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -320,6 +321,38 @@ func deviceTaskResult(res DeviceTaskResult) (agent.ToolRunResult, bool) {
 		}, true
 	}
 
+	// 🔴 端侧「执行成功但结果内容表示失败」→ 归一为 ToolError（2026-12 修复）。
+	//
+	// ## 真实缺陷（会话 5e0a0207 实测发现）
+	//
+	// 端侧 `Router::dispatch` 只要 executor 返回 `Ok` 就判 `status=success`。
+	// 于是 `run_command` 跑出 `exit=3` 时，服务端这里看到的是 `status=ok`，
+	// 工具事件落地为「成功」。而**服务端本地**执行同一命令时
+	// `toolapi.Result.IsError=true` → `invoke.go:341` 走 `failure(ToolError)`。
+	//
+	// 后果：模型以为命令跑成功了（如以为测试通过，实际编译都失败），
+	// 不会去修正。这比直接报错危险得多 —— 是一个**静默的假成功**。
+	//
+	// ## 为什么在这里判，而不是在 device_executor/cmd 层
+	//
+	// cmd 层只做「协议帧 → tools 域语义」的一对一翻译，不该解析业务载荷；
+	// 而本函数正是「端侧结果 → 引擎可消费结果」的唯一汇聚点，
+	// 与 `invoke.go` 里 `res.IsError` 的判定位置同层同职责。
+	//
+	// ## 只认 `is_error: true`，不做别的启发式
+	//
+	// 端侧明确的 `is_error` 是唯一信号。不去猜"content 里有 error 字样"这类
+	// 启发式 —— 那会把正常输出里的 "error" 单词误判成失败（本仓禁用文案匹配）。
+	if isError, ok := devicePayloadIsError(res.Result); ok && isError {
+		return agent.ToolRunResult{
+			Status:      model.ToolError,
+			Error:       devicePayloadContent(res.Result),
+			Executor:    model.ExecutorDevice,
+			DeviceID:    res.DeviceID,
+			SourceTrust: model.TrustUntrusted,
+		}, true
+	}
+
 	raw, marshalErr := json.Marshal(devicePayload(res))
 	if marshalErr != nil {
 		return failure(model.ToolError, "端侧结果序列化失败: "+marshalErr.Error()), true
@@ -331,6 +364,73 @@ func deviceTaskResult(res DeviceTaskResult) (agent.ToolRunResult, bool) {
 		DeviceID:    res.DeviceID,
 		SourceTrust: model.TrustUntrusted, // 不变量 4：端侧结果一律不可信，供阶段 F 复检
 	}, true
+}
+
+// devicePayloadIsError 读取端侧结果里的 `is_error` 标记。
+//
+// 返回 `(值, 是否存在)`：区分「显式 false」与「旧端侧根本没这个字段」。
+// 旧端侧（`run_command` 未带该字段的版本）会走"不存在"分支，
+// 行为与改造前逐字一致 —— 向后兼容不能靠"默认 false"这种含糊处理，
+// 显式区分二者才能在排障时回答「这条结果是新端侧还是旧端侧给的」。
+//
+// 端侧结果可能有两层形状（历史包袱，见 `recordDeviceSnapshot` 的二次解信封）：
+//   - 直接是业务 JSON：`{"content":..,"is_error":true,..}`
+//   - 被信封包过一层：`{"content":"<内层JSON字符串>","meta":{..}}`
+//
+// 故两层都查，与快照元数据的解析口径保持一致。
+func devicePayloadIsError(raw json.RawMessage) (bool, bool) {
+	if len(raw) == 0 {
+		return false, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return false, false
+	}
+	if v, ok := obj["is_error"]; ok {
+		// 🔴 必须显式排除 `null`：Go 的 `json.Unmarshal([]byte("null"), &b)`
+		// **不报错也不改值**（对基本类型的 null 是 no-op），若不判断就会把
+		// `"is_error":null` 当成"存在且为 false"，从而在排障时误导
+		// （看起来端侧发了该字段，实际语义是"没给"）。
+		if s := string(bytes.TrimSpace(v)); s == "null" {
+			return false, false
+		}
+		var b bool
+		if json.Unmarshal(v, &b) == nil {
+			return b, true
+		}
+	}
+	// 信封形态：content 是内层 JSON 字符串
+	if c, ok := obj["content"]; ok {
+		var inner string
+		if json.Unmarshal(c, &inner) == nil && strings.HasPrefix(strings.TrimSpace(inner), "{") {
+			return devicePayloadIsError(json.RawMessage(inner))
+		}
+	}
+	return false, false
+}
+
+// devicePayloadContent 提取端侧结果的正文（用于失败时的 Error 文案）。
+//
+// 失败路径要把命令的 stdout/stderr 交给模型（它据此自我纠正），
+// 故取正文而不是给一句笼统的"端侧执行失败"。
+func devicePayloadContent(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "端侧执行失败"
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "端侧执行失败"
+	}
+	if c, ok := obj["content"]; ok {
+		var s string
+		if json.Unmarshal(c, &s) == nil {
+			if strings.TrimSpace(s) == "" {
+				return "端侧执行失败"
+			}
+			return s
+		}
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 // devicePayload 把端侧结果包装成与本地执行**同形状**的合法 JSON。
