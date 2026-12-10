@@ -716,10 +716,41 @@ type openaiStream struct {
 	closed    bool
 }
 
+// maxSSELineBytes SSE 单行的字节上限（bufio.Scanner 的 token 上限）。
+//
+// ## 为什么是 8MB（2026-12 O1 议题定案）
+//
+// ### 真实流量远小于此
+//
+// 上游按 token 分片发 `delta.tool_calls[].function.arguments`，单片通常只有
+// 几字节到几 KB。实测（`sse_line_limit_test.go`）：
+// 累积 2MB 参数、每片 4KB 时，**单行最大只有几 KB**，1MB 上限完全没被触碰。
+//
+// ### 但「一次性发全量」的实现差异必须兜住
+//
+// SSE 协议不禁止上游把整个参数值放在一行里发。而本项目允许的单次写入上限是
+// **4MB**（端侧 `WRITE_MAX_BYTES`，`harness_desktop/crates/hd-core/src/executor/fs_util.rs`）。
+// 若某个 OpenAI 兼容实现真的把 4MB 的 `write_file` 参数塞进一行，
+// 1MB 上限会让它**永远读不进来**（重试无用 —— 每行都这么大）。
+//
+// 故上限取 8MB = 4MB 业务上限 × 2 倍余量（JSON 转义 `/` 与中文 UTF-8 都会膨胀）。
+//
+// ### 为什么不是「不限」
+//
+// `bufio.Scanner` 的本质是把一行读进内存。限额的意义是：**单个恶意/异常上游
+// 不能让我们无限增长内存**。8MB × 少量并发仍在可控范围；不设限则是一个
+// 无界内存增长面。这也是不能用 `bufio.Reader.ReadString` 直接替代的原因。
+//
+// ### 代价与可观测性
+//
+// 超过 8MB 时 `scanner.Err()` 返回 `token too long`，经 `WrapError` 存进 cause，
+// 由 `Error.Detail()` 透出给用户与日志 —— 排障时能一眼看出「该调上限」而不是
+// 「重试就好」（后者对这类错误完全无效）。
+const maxSSELineBytes = 8 << 20
+
 func newOpenAIStream(resp *http.Response, firstTokenTimeout time.Duration) *openaiStream {
 	s := &openaiStream{resp: resp, scanner: bufio.NewScanner(resp.Body)}
-	// SSE 单行可能较长（工具参数分片），放宽到 1MB
-	s.scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	s.scanner.Buffer(make([]byte, 0, 64<<10), maxSSELineBytes)
 	if firstTokenTimeout > 0 {
 		s.timer = time.AfterFunc(firstTokenTimeout, func() {
 			atomic.StoreInt32(&s.timedOut, 1)
