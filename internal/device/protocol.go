@@ -318,6 +318,14 @@ const (
 	WorkspaceOpWriteFile = "write_file"
 	// WorkspaceOpList 列举目录，只返回目录名（与 fs.list 语义一致）。
 	WorkspaceOpList = "list"
+	// WorkspaceOpRestoreSnapshot 恢复端侧快照（2026-12 阶段 B 跨端回滚）。
+	//
+	// 语义：按 snapshot_id 从端侧本地 CAS 取回内容，写回 path 指向的文件。
+	//
+	// 🚨 端侧必须过 Policy 写闸门（`SnapshotStore::restore_checked`）：
+	// 快照的 meta.json 在用户机器上可被篡改，若直接信任其中记录的路径写盘，
+	// 就等于给远程开了一个不经沙箱的写盘入口。
+	WorkspaceOpRestoreSnapshot = "restore_snapshot"
 )
 
 // WorkspaceInvokePayload 能力原语调用请求（服→端）。
@@ -347,6 +355,15 @@ type WorkspaceInvokePayload struct {
 	//    该路径若不可 canonicalize 或落在 roots 外，端侧照样拒绝。
 	//    它只影响「相对路径拼到哪儿」，不扩大任何可访问范围。
 	WorkspaceRoot string `json:"workspace_root,omitempty"`
+	// SnapshotID 要恢复的端侧快照 ID（仅 restore_snapshot 使用，2026-12 阶段 B）。
+	//
+	// 与 Path 配合使用：Path 是**期望恢复到的**相对路径，端侧会校验
+	// 「快照 meta 里记录的路径」与 Path 一致才恢复。
+	//
+	// 🚨 为什么必须同时给 Path 而不是只给 ID：快照的 meta.json 在用户机器上
+	// 可被篡改，若只按 ID 恢复，端侧就变成「按本地 meta 里的任意路径写盘」。
+	// 带上期望路径后，篡改 meta 会被路径一致性校验拦下。
+	SnapshotID string `json:"snapshot_id,omitempty"`
 }
 
 // WorkspaceInvokeResultPayload 能力原语调用结果（端→服）。

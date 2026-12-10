@@ -374,12 +374,17 @@ func (p *WorkspaceProxy) unregister(reqID string) {
 // 且端侧校验是安全边界（不可外包），服务端校验是效率边界（早失败）。
 func validateInvokeRequest(req WorkspaceInvokePayload) error {
 	switch req.Op {
-	case WorkspaceOpReadFile, WorkspaceOpWriteFile, WorkspaceOpList:
+	case WorkspaceOpReadFile, WorkspaceOpWriteFile, WorkspaceOpList, WorkspaceOpRestoreSnapshot:
 	default:
 		return apperr.New(apperr.CodeInternal, "未知的工作区能力操作: %q", req.Op)
 	}
 	if strings.TrimSpace(req.Path) == "" && req.Op != WorkspaceOpList {
 		return apperr.New(apperr.CodeInternal, "工作区能力调用缺少 path")
+	}
+	// restore_snapshot 必须同时给 path 与 snapshot_id：
+	// 只有 ID 时端侧只能按本地 meta 的路径写盘，那是可被篡改的输入。
+	if req.Op == WorkspaceOpRestoreSnapshot && strings.TrimSpace(req.SnapshotID) == "" {
+		return apperr.New(apperr.CodeInternal, "恢复快照缺少 snapshot_id")
 	}
 	if req.Op == WorkspaceOpWriteFile {
 		// base64 后长度约为原始的 4/3，这里按原始口径的 2 倍留余量。

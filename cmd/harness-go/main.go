@@ -988,6 +988,26 @@ func run() error {
 	// 🚨 与上面那行语义相反、不可合并：执行根在设备空间为空，工作区根恰恰才有值。
 	// 未注入时不下发 workspace_root，端侧行为与改造前完全一致（纯增量）。
 	toolRunner.WithWorkspaceRoots(execRootResolver)
+
+	// 快照阶段 B：端侧快照恢复通道（回滚 service 经它让设备写回本地文件）。
+	//
+	// 放在这里而不是设备域初始化处的理由：需要 `execRootResolver`（下一段才定义）
+	// 解析会话工作区根，端侧据此把相对路径归一成绝对路径，再与快照 meta 比对后才写盘。
+	// 未启用设备域时 `deviceWorkspaceProxy` 为 nil ⇒ NewSnapshotRestorer 返回 nil
+	// ⇒ 端侧回滚明确报「未装配恢复通道」，绝不静默失败。
+	if deviceWorkspaceProxy != nil {
+		rollbackSvc.SetDeviceSnapshots(device.NewSnapshotRestorer(
+			deviceWorkspaceProxy,
+			func(rctx context.Context, sid string) string {
+				root, rErr := execRootResolver.ResolveWorkspaceRoot(rctx, sid)
+				if rErr != nil {
+					return ""
+				}
+				return root
+			},
+		))
+		logger.Info("端侧快照恢复通道已接线（回滚 device-local 快照时经设备通道写回）")
+	}
 	if !cfg.Workspace.EnforceFSRoots {
 		// 显式降级必须高亮：这意味着任何登录用户都能把项目目录指向主机任意位置。
 		logger.Warn("已关闭目录白名单强制（workspace.enforce_fs_roots=false）：" +

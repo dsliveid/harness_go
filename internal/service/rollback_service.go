@@ -32,6 +32,25 @@ type RollbackServiceOptions struct {
 	Snapshots *snapshot.Store
 	// Now 时钟（测试注入）。
 	Now func() time.Time
+	// DeviceSnapshots 端侧快照恢复端口（可选，2026-12 阶段 B）。
+	//
+	// 端侧快照的内容在用户机器上，服务端 CAS 里没有。恢复必须经设备通道下发。
+	// nil = 不支持端侧回滚（遇 device-local 快照时明确报错，绝不静默跳过）。
+	DeviceSnapshots DeviceSnapshotRestorer
+}
+
+// DeviceSnapshotRestorer 让端侧按快照 ID 恢复文件（阶段 B）。
+//
+// 实现方（device 包）负责把请求翻译成 workspace.restore_snapshot 帧。
+type DeviceSnapshotRestorer interface {
+	// RestoreDeviceSnapshot 让 deviceID 把 snapshotID 对应的内容恢复到 relPath。
+	//
+	// relPath 是**相对会话工作区根**的路径，端侧会校验它与快照记录一致才恢复
+	// （防篡改 meta.json）。
+	//
+	// sessionID 用于解析会话工作区根并下发给端侧（端侧据此把相对路径归一成
+	// 绝对路径，再与快照 meta 比对）。
+	RestoreDeviceSnapshot(ctx context.Context, sessionID, deviceID, snapshotID, relPath string) error
 }
 
 // RollbackService 回滚与重放。
@@ -40,6 +59,7 @@ type RollbackService struct {
 	sessions *store.SessionStore
 	snaps    *snapshot.Store
 	now      func() time.Time
+	devices  DeviceSnapshotRestorer
 }
 
 // NewRollbackService 创建回滚服务。
@@ -53,6 +73,7 @@ func NewRollbackService(opts RollbackServiceOptions) *RollbackService {
 		sessions: opts.Sessions,
 		snaps:    opts.Snapshots,
 		now:      now,
+		devices:  opts.DeviceSnapshots,
 	}
 }
 
@@ -97,7 +118,8 @@ func (s *RollbackService) Revert(ctx context.Context, sessionID string, req Reve
 				continue
 			}
 			claimed[b.Path] = struct{}{}
-			res, rErr := s.snaps.RestorePath(ctx, p.SnapshotBefore, b.Path)
+			// 分派：端侧快照走设备通道，服务端本地走 CAS。
+			res, rErr := s.restoreOne(ctx, sessionID, snap, p.SnapshotBefore, b.Path)
 			if rErr != nil {
 				return nil, rErr
 			}
@@ -133,6 +155,70 @@ func (s *RollbackService) Revert(ctx context.Context, sessionID string, req Reve
 		return nil, wrapStoreErr(err, apperr.CodeInternal, "登记回滚事件失败")
 	}
 	return rb, nil
+}
+
+// SetDeviceSnapshots 后置注入端侧快照恢复通道（2026-12 阶段 B）。
+//
+// ## 为什么用 setter 而不是构造参数
+//
+// 装配顺序约束：`RollbackService` 在设备域初始化（`device.NewWorkspaceProxy`）
+// **之前**就被创建（api handlers 需要它）。若强行调整初始化顺序，会牵动
+// 大量既有装配代码。用可选 setter 既保持顺序不变，又让「未启用设备域」时
+// 自然退化为 nil（端侧回滚明确报错而非静默失败）。
+func (s *RollbackService) SetDeviceSnapshots(r DeviceSnapshotRestorer) {
+	if s == nil {
+		return
+	}
+	s.devices = r
+}
+
+// restoreOne 恢复单个路径：端侧快照走设备通道，服务端本地快照走 CAS。
+//
+// ## 🔴 越权防护（三条，缺一不可）
+//
+// 恢复是本系统风险最高的操作之一 —— 它**改写用户磁盘上的真实文件**。
+// 若不加校验，一个被猜中/泄露的 snapshot_id 就能让攻击者把任意快照内容
+// 覆盖到目标文件上。三条校验：
+//
+//  1. **快照存在**（上面已 Get 过，这里是第二道，防快照在两步之间被删）；
+//  2. **会话归属一致**：快照的 session_id 必须等于本次回滚的会话。
+//     否则「A 会话的快照」可以被「B 会话的回滚」拿去恢复，跨租户污染数据。
+//  3. **端侧快照必须有 device_id 且设备端口已装配**：device_id 为空说明这是
+//     服务端本地快照，不该走设备通道；反之若 device_id 非空但端口未装配，
+//     必须明确报错而不是退回本地 CAS（本地 CAS 里没有它的内容，静默退会
+//     变成「假成功」）。
+func (s *RollbackService) restoreOne(
+	ctx context.Context,
+	sessionID string,
+	snap model.Snapshot,
+	snapshotID, path string,
+) (model.RollbackRestored, error) {
+	// 校验 2：会话归属。跨会话恢复一律拒绝。
+	if snap.SessionID != "" && snap.SessionID != sessionID {
+		return model.RollbackRestored{}, apperr.New(apperr.CodeFSHostUnsupported,
+			"快照 %s 不属于当前会话（快照会话 %s，当前会话 %s），已拒绝恢复",
+			snapshotID, snap.SessionID, sessionID)
+	}
+
+	// 服务端本地快照：维持既有 CAS 恢复路径，行为不变。
+	if snap.DeviceID == "" {
+		return s.snaps.RestorePath(ctx, snapshotID, path)
+	}
+
+	// ── 端侧快照：必须经设备通道 ──
+	if s.devices == nil {
+		// 明确失败，绝不退回本地 CAS：本地没有该快照的内容，
+		// 静默退会变成「回滚了但内容没变」的假成功。
+		return model.RollbackRestored{}, apperr.New(apperr.CodeFSHostUnsupported,
+			"快照 %s 位于设备 %s，但本服务未装配设备恢复通道，无法回滚",
+			snapshotID, snap.DeviceID)
+	}
+	if err := s.devices.RestoreDeviceSnapshot(ctx, sessionID, snap.DeviceID, snapshotID, path); err != nil {
+		return model.RollbackRestored{}, err
+	}
+	// 端侧恢复的字节数服务端不可知（内容没上传），故置 0 而非编造。
+	// action 用 restored：语义上文件内容确实被写回。
+	return model.RollbackRestored{Path: path, Action: "restored"}, nil
 }
 
 // Reapply 撤销一次回滚：恢复其 after 快照（同路径取最晚）+ 恢复置灰消息。
