@@ -431,6 +431,10 @@ func run() error {
 			return approval.AccessMode(sess.AccessMode), nil
 		},
 		Rules: approvalPolicy,
+		// 端侧快照元数据入库（阶段 A，2026-12）。
+		// 端侧每次写盘都在本机落快照但服务端无从知晓，这里把元数据写成主库
+		// snapshots 的一行（device_id 非空、hash 为空），UI 才能列出并可回滚。
+		DeviceSnapshots: service.NewDeviceSnapshotRecorder(mainStore, logger),
 	})
 	if err != nil {
 		return err

@@ -35,6 +35,9 @@ function toUiSnapshots(anchors: SnapshotAnchor[]): Snapshot[] {
         isNewFile: p.absent === true,
         sizeBytes: p.size ?? a.size ?? 0,
         createdAt: a.created_at,
+        // 端侧快照的 device_id 非空；服务端本地为空/缺省。
+        // 透传而非补造：后端没给（旧数据）就是 undefined，UI 按「服务端本地」处理。
+        deviceId: a.device_id || undefined,
       })
     }
   }

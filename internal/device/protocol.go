@@ -360,6 +360,18 @@ type WorkspaceInvokeResultPayload struct {
 	Entries []string `json:"entries,omitempty"`
 	// Size 写入/读取的字节数（便于服务端做上限与审计校验）。
 	Size int64 `json:"size,omitempty"`
+	// Snapshot 本次写入/删除在**端侧**落下的快照元数据（2026-12 阶段 A）。
+	//
+	// 为什么必须有它：端侧每次写盘都会在用户机器上落快照（用于回滚），
+	// 但服务端原本对此**一无所知** —— 实测会话 d9763577 有 14 次成功端侧写操作，
+	// 主库 snapshots 表该会话记录数 = 0，导致 UI 看不到、也无法回滚。
+	//
+	// 🚨 **只传元数据，不传内容**：内容留在用户机器（端侧 CAS），这里只带
+	// id / path / kind / size。单文件可达 WRITE_MAX_BYTES，回传全量会让 WS 帧暴涨。
+	//
+	// 可选字段（omitempty）：旧端侧不发送时该键不出现，服务端按 nil 跳过，
+	// 行为与改造前逐字一致。
+	Snapshot *WorkspaceSnapshotMeta `json:"snapshot,omitempty"`
 	// OK 是否成功。false 时必须带 Code 与 Error。
 	OK bool `json:"ok"`
 	// Code 端侧错误码（path_denied / path_not_found / bad_args / io / timeout），
@@ -367,6 +379,25 @@ type WorkspaceInvokeResultPayload struct {
 	Code string `json:"code,omitempty"`
 	// Error 可读错误文案（直接来自端侧 ExecError 的 Display）。
 	Error string `json:"error,omitempty"`
+}
+
+// WorkspaceSnapshotMeta 端侧快照的**元数据**（不含内容）。
+//
+// 与服务端本地快照的差别：服务端快照的 Paths[].Hash 指向服务端 CAS 里的
+// blob（内容可恢复）；端侧快照的 hash 为空 —— 内容留在用户机器上，
+// 服务端只持有这行元数据，恢复必须经设备通道下发（阶段 B）。
+type WorkspaceSnapshotMeta struct {
+	// ID 端侧快照 ID（端侧 SnapshotStore 的目录名）。
+	ID string `json:"id"`
+	// Path 产生快照的**相对路径**（相对会话工作区根）。
+	//
+	// 用相对路径而非端侧绝对路径：服务端 CAS 与 UI 都以工作区相对路径为键，
+	// 传绝对路径会让同一文件在不同机器上产生不同的键，无法比对与展示。
+	Path string `json:"path"`
+	// Kind 快照时序语义：before / after。
+	Kind string `json:"kind,omitempty"`
+	// Size 原文件字节数（新建文件时为 0）。
+	Size int64 `json:"size,omitempty"`
 }
 
 // TaskDispatchPayload 任务派发（C-4；A 阶段冻结的必选形状 + v2 增量可选字段）。

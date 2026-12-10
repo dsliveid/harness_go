@@ -96,6 +96,60 @@ type Deps struct {
 	// （见 config 的 compaction.max_context_tokens），否则又会变成
 	// 「机制存在但常年休眠」——那正是本次事故的制度性根因。
 	MaxContextTokens int
+	// DeviceSnapshots 端侧快照元数据入库（可选，2026-12 阶段 A）。
+	//
+	// ## 为什么需要它
+	//
+	// 端侧每次 write_file / edit_file / delete_file 都在用户机器本地落快照
+	// （内容留在本机），但服务端原本对此一无所知 —— 实测会话 d9763577 有 14 次
+	// 成功端侧写操作，主库 snapshots 表该会话记录数 = 0，于是 UI 看不到、
+	// RollbackService 也无行可依，端侧改动事实上无法回滚。
+	//
+	// 端侧执行结果（task.result 的 Result）里已带快照元数据，引擎在这里把它
+	// 转成主库 snapshots 的一行（device_id 非空，Paths[].Hash 为空表示
+	// 「内容在设备上」）。
+	//
+	// nil = 不记录（行为与改造前一致）。
+	DeviceSnapshots DeviceSnapshotRecorder
+}
+
+// DeviceSnapshotRecorder 把端侧快照元数据落库（阶段 A：可见性）。
+//
+// 实现必须**不阻断业务流程**：快照只是「可回滚性」的增强，写入本身已经成功；
+// 若记录失败就报错，用户会误以为文件没写进去。故调用方只记日志。
+type DeviceSnapshotRecorder interface {
+	// RecordDeviceSnapshot 记录一条端侧快照。
+	//
+	// 入参：
+	//   - info 调用锚点（SessionID / RunID / ToolEventID），取自引擎上下文；
+	//   - deviceID 产生快照的设备；
+	//   - meta 端侧回传的快照元数据（id / path / kind / size）。
+	RecordDeviceSnapshot(ctx context.Context, info CallInfo, deviceID string, meta DeviceSnapshotMeta) error
+}
+
+// DeviceSnapshotMeta 端侧回传的快照元数据（与服务端 protocol 包的同名结构对应）。
+//
+// 单独定义而非直接 import device 包：agent 层不依赖设备域（与 ToolRunner、
+// EventPublisher 等端口同一约束），保持引擎可用假实现单测。
+type DeviceSnapshotMeta struct {
+	// ID 端侧快照 ID。
+	ID string
+	// Path 相对工作区根的路径。
+	Path string
+	// Kind before / after。
+	Kind string
+	// Size 原文件字节数。
+	Size int64
+}
+
+// CallInfo 调用锚点（SessionID / RunID / ToolEventID）。
+//
+// 与 pkg/toolapi.CallInfo 同形；在此重复一份是为了让 agent 层不 import
+// toolapi（保持端口层最小依赖）。装配层负责两者转换。
+type CallInfo struct {
+	SessionID   string
+	RunID       string
+	ToolEventID string
 }
 
 // maxCompactionsPerRun 单个 Run 内允许的压缩次数上限。
@@ -1143,6 +1197,99 @@ func (e *Engine) streamOnce(ctx context.Context, req RunRequest, provider llm.Pr
 	return out, "", "", "", tokens
 }
 
+// recordDeviceSnapshot 把端侧执行结果里的快照元数据写入主库（阶段 A，2026-12）。
+//
+// ## 为什么在这里而不是 Runner
+//
+// `internal/tools.Runner` 的既有约束是「不去存储」（见 invoke.go 的 Runner 注释），
+// 而快照行需要 session/run/tool_event 三个锚点 —— 那正好是引擎层的知识。
+// 更重要的是：写入时机必须在 `FinishToolEvent` **之后**，这样快照行与
+// 工具事件行是同一笔事实的两种投影，不会出现「有快照行但工具事件缺失」。
+//
+// ## 三层过滤（任一不满足即静默跳过）
+//
+//  1. 未注入 DeviceSnapshots（未装配）→ 跳过，行为与改造前一致；
+//  2. 非端侧执行，或工具执行未成功 → 跳过（服务端本地的快照由 fs 插件自己登记）；
+//  3. 端侧返回体里没有 snapshot 字段 → 跳过（旧端侧、或该工具本就不落快照）。
+//
+// ## 失败绝不阻断
+//
+// 快照只是「可回滚性」的增强，文件写入本身已经成功。若这里报错让工具失败，
+// 用户会误以为文件没写进去 —— 那比「没有快照」糟糕得多。故只记日志。
+func (e *Engine) recordDeviceSnapshot(
+	ctx context.Context,
+	req RunRequest,
+	eventID, toolName string,
+	result ToolRunResult,
+	execInfo model.ToolEventExec,
+) {
+	if e.deps.DeviceSnapshots == nil {
+		return
+	}
+	// 只处理端侧执行成功的结果：服务端本地快照由 fs 插件在写盘前自己登记，
+	// 这里再记一次会产生重复行。
+	if execInfo.Executor != model.ExecutorDevice || result.Status != model.ToolOK {
+		return
+	}
+	meta, ok := extractDeviceSnapshot(result.ResultJSON)
+	if !ok {
+		return
+	}
+	info := CallInfo{
+		SessionID:   req.SessionID,
+		RunID:       req.RunID,
+		ToolEventID: eventID,
+	}
+	if err := e.deps.DeviceSnapshots.RecordDeviceSnapshot(ctx, info, execInfo.DeviceID, meta); err != nil {
+		// 只记日志：见函数注释「失败绝不阻断」。
+		slog.Warn("记录端侧快照元数据失败（不影响工具结果）",
+			"tool", toolName, "device_id", execInfo.DeviceID, "err", err)
+	}
+}
+
+// extractDeviceSnapshot 从端侧结果 JSON 里取出 snapshot 元数据。
+//
+// 端侧结果在服务端被包成 `{"content": "<端侧原始JSON字符串>", "meta": {...}}`
+// （见 tools.devicePayload），所以快照字段藏在 content 的**字符串**里，
+// 需要二次 Unmarshal。这也是需要单独一个函数的原因：直接解析外层拿不到。
+func extractDeviceSnapshot(resultJSON string) (DeviceSnapshotMeta, bool) {
+	if strings.TrimSpace(resultJSON) == "" {
+		return DeviceSnapshotMeta{}, false
+	}
+	// 外层信封
+	var envelope struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(resultJSON), &envelope); err != nil {
+		return DeviceSnapshotMeta{}, false
+	}
+	if strings.TrimSpace(envelope.Content) == "" {
+		return DeviceSnapshotMeta{}, false
+	}
+	// 内层端侧原始结果
+	var inner struct {
+		Snapshot *struct {
+			ID   string `json:"id"`
+			Path string `json:"path"`
+			Kind string `json:"kind"`
+			Size int64  `json:"size"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(envelope.Content), &inner); err != nil {
+		return DeviceSnapshotMeta{}, false
+	}
+	if inner.Snapshot == nil || strings.TrimSpace(inner.Snapshot.ID) == "" {
+		// 端侧没落快照（旧版本 / 该工具不落快照 / snapshots 未装配）。
+		return DeviceSnapshotMeta{}, false
+	}
+	return DeviceSnapshotMeta{
+		ID:   inner.Snapshot.ID,
+		Path: inner.Snapshot.Path,
+		Kind: inner.Snapshot.Kind,
+		Size: inner.Snapshot.Size,
+	}, true
+}
+
 // effectiveAccessMode 返回当前审批应采用的访问模式：
 // Deps.AccessModeProvider 可用时实时读库（切换即时生效），失败回落 Run 启动快照。
 func (e *Engine) effectiveAccessMode(ctx context.Context, req RunRequest) approval.AccessMode {
@@ -1422,6 +1569,9 @@ func (e *Engine) execTool(ctx context.Context, sdb SessionDB, req RunRequest, tc
 	}.Normalized()
 	_ = sdb.FinishToolEvent(dbctx(ctx), eventID, result.Status, result.ResultJSON, result.ResultBlob,
 		result.Error, execInfo)
+	// 端侧快照元数据入库（阶段 A，2026-12）：只对**端侧执行成功**的结果做，
+	// 且失败不阻断流程（快照是增强能力，写入本身已成功）。
+	e.recordDeviceSnapshot(ctx, req, eventID, tc.Name, result, execInfo)
 	// 审计副本（天库）：会话库的 tool_events 是事实源，这里额外投递一条可丢弃的查询副本。
 	// 丢失只影响跨会话按时间审计，不影响任何业务功能。
 	e.recordToolTrace(ctx, req, ev, result.ResultJSON, result.ResultBlob, result.Error, execInfo, result.Status)

@@ -565,6 +565,9 @@ function LocalSnapshotSection() {
             </span>
             <span className="font-mono text-[12px] truncate flex-1">{s.filePath}</span>
             {s.isNewFile && <Badge tone="green">新建</Badge>}
+            {/* 端侧快照（2026-12 阶段 A）：内容在用户机器上，服务端只有元数据。
+                🚨 必须显式标注，否则用户会以为点「可回滚」能在服务端生效。 */}
+            {s.deviceId && <Badge tone="cyan">设备本地</Badge>}
             {s.skipped ? (
               <Badge tone="yellow">跳过</Badge>
             ) : s.revertedAt ? (

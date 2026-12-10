@@ -1352,6 +1352,15 @@ export interface Snapshot {
   run_id?: string;
   tool_event_id?: string;
   task_id?: string;
+  /**
+   * 快照归属设备（2026-12 新增，迁移 0018）。
+   *
+   * 空/缺省 = **服务端本地**快照（内容在服务端 CAS，可直接回滚）。
+   * 非空 = **设备本地**快照：内容留在用户机器上，服务端只持这一行元数据，
+   *        回滚需经设备通道（阶段 B）。UI 必须区分两者并标注来源，
+   *        否则用户会以为服务端也能回滚本地快照。
+   */
+  device_id?: string;
   kind: 'before' | 'after' | 'checkpoint';
   paths: SnapshotBinding[];
   size: number;
