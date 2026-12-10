@@ -142,6 +142,12 @@ func NewRouter(d Deps) http.Handler {
 	// 审批决策（B-3）：aid = 等待中的审批 ID（= 工具事件 ID）
 	mux.HandleFunc("POST /api/v1/sessions/{sid}/runs/{rid}/approvals/{aid}/decide", h.decideApproval)
 
+	// 对话附件（对话框粘贴截图 / 选择文件）：先上传拿 hash，再随 Run 提交。
+	// 与 /artifacts/{id} 的分界：制品是「已产出的快照二进制」（只读、内容寻址于快照 CAS），
+	// 附件是「用户本轮上传的内容」，两者存储与生命周期完全不同，不可混用同一路径。
+	mux.HandleFunc("POST /api/v1/attachments", h.uploadAttachment)
+	mux.HandleFunc("GET /api/v1/attachments/{hash}", h.downloadAttachment)
+
 	// 运维
 	mux.HandleFunc("GET /api/v1/settings/maintenance", h.maintenance)
 

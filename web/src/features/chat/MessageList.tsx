@@ -3,13 +3,16 @@ import { useChat } from '../../stores/chatStore'
 import { useSessions } from '../../stores/sessionStore'
 import { MarkdownLite } from '../../components/MarkdownLite'
 import { VirtualList, type ScrollTarget } from '../../components/VirtualList'
-import { cn } from '../../components/ui'
+import { Modal, cn } from '../../components/ui'
 import { useUI } from '../../stores/uiStore'
-import { AlertTriangle, ArrowDown, Check, ChevronUp, Clock, Copy, GitBranch, GitCompare, Loader2, RotateCcw, RotateCw, Sparkles, Trash2, Zap } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { AlertTriangle, ArrowDown, Check, ChevronUp, Clock, Copy, Download, Expand, ExternalLink, FileText, GitBranch, GitCompare, Image as ImageIcon, ImageOff, Loader2, RotateCcw, RotateCw, Sparkles, Trash2, Zap } from 'lucide-react'
 import { ProcessDrawer, formatStepMs, formatStepTokens } from './ProcessDrawer'
 import { ReasoningCard } from './ReasoningCard'
 import { formatDuration, RunProgressInline, useLiveElapsed, type RunPhase } from './LiveProgress'
-import type { Message } from '../../types'
+import { ATT_CHIP_CLS, ATT_THUMB_BOX_CLS, ATT_THUMB_CLS, isImageAttachment } from './attachmentChip'
+import { api } from '../../lib/api'
+import type { Attachment, Message } from '../../types'
 
 interface TurnGroup {
   turnSeq: number
@@ -553,6 +556,153 @@ function JumpToLatestButton({ onClick }: { onClick: () => void }) {
 }
 
 /**
+ * 字节数人类可读（与服务端 model.HumanSize、Composer fmtSize 同口径）。
+ *
+ * 单独一份而不复用 Composer 的 fmtSize：那个只在输入框内展示待发附件，
+ * 两处若共用一个内部函数就必须跨文件导出，反而增加耦合。
+ */
+function fmtByteSize(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)}MB`
+  if (n >= 1024) return `${(n / 1024).toFixed(0)}KB`
+  return `${n}B`
+}
+
+/**
+ * 用户消息里的附件芯片（对齐老版本 harness_mini：统一样式的图文芯片 + 就地放大）。
+ *
+ * # 为什么要重写（旧实现的三个具体缺陷）
+ * 1. 图片曾是 96×96 纯图方块、文件是另一种胶囊形，两种壳体尺寸/圆角/字号都不同，
+ *    同一条消息里混排时高度忽高忽低，与输入框（Composer）的 36×36 芯片也对不上 ——
+ *    发送瞬间缩略图「突变」成另一种样式，观感上像附件被换掉了。现统一走
+ *    attachmentChip.ts 的共享尺寸口径（36×36 缩略槽 + 图文两行 + 220px 上限）。
+ * 2. 主交互曾是 `target=_blank` 打开原图：同一端点在某些响应头配置下会被浏览器
+ *    当成下载（图直接「消失」成文件），且离开对话、丢上下文。现改为**就地弹窗放大**；
+ *    `target=_blank` 降级为弹窗里的备用入口。
+ * 3. 没有破图兜底：内容寻址存储被清理或字节损坏时 `<img>` 只留一个空白小方块，
+ *    用户无法判断是「图挂了」还是「自己看错了」。现在 onError 立刻切成显式失效
+ *    占位（图片图标 + 文案），并保留下载通道。
+ *
+ * 地址一律经 api.attachmentUrl 拼接（同源，自带会话 Cookie）。
+ * 为什么不用 blob:：历史回放时本地 File 早已不存在，只有服务端内容寻址地址能长期有效；
+ * 粘贴瞬间的 blob: 预览只活在输入框（Composer）。
+ */
+function UserAttachmentChip({ att }: { att: Attachment }) {
+  const url = api.attachmentUrl(att.hash)
+  const isImage = isImageAttachment(att)
+  const label = att.name || att.hash.slice(0, 8)
+  const size = att.size ? fmtByteSize(att.size) : ''
+  /** 就地放大预览的开关（图片走弹窗，不再跳标签页） */
+  const [previewOpen, setPreviewOpen] = useState(false)
+  /** 破图兜底标记（缩略图 或 大图任一失败都置位，关掉弹窗也不回退成空白方块） */
+  const [broken, setBroken] = useState(false)
+
+  // 非图片：保持「点击下载」的文件芯片，但外壳与缩略槽位跟图片完全同口径
+  if (!isImage) {
+    return (
+      <a
+        href={url}
+        download={label}
+        className={cn(ATT_CHIP_CLS, 'text-ink hover:border-accent transition-colors')}
+        title={`${label}${size ? ` · ${size}` : ''}（点击下载）`}
+      >
+        <span className={cn(ATT_THUMB_BOX_CLS, 'inline-flex items-center justify-center bg-accent/10 border border-accent/20 text-accent')}>
+          <FileText size={15} />
+        </span>
+        <span className="min-w-0 flex flex-col">
+          <span className="text-[12px] truncate font-medium leading-tight">{label}</span>
+          {size && <span className="text-[10px] text-inkfaint font-mono leading-tight">{size}</span>}
+        </span>
+        <Download size={12} className="shrink-0 text-inkfaint" />
+      </a>
+    )
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setPreviewOpen(true)}
+        className={cn(ATT_CHIP_CLS, 'text-left hover:border-accent transition-colors cursor-pointer')}
+        title={`${label}${size ? ` · ${size}` : ''}${broken ? '（预览不可用，仍可下载）' : '（点击放大查看）'}`}
+      >
+        {broken ? (
+          <span className={cn(ATT_THUMB_BOX_CLS, 'inline-flex items-center justify-center bg-panel2 border border-edge text-inkfaint')}>
+            <ImageOff size={15} />
+          </span>
+        ) : (
+          <img
+            src={url}
+            alt={label}
+            loading="lazy"
+            className={cn(ATT_THUMB_CLS, 'bg-panel2')}
+            onError={() => setBroken(true)}
+          />
+        )}
+        <span className="min-w-0 flex flex-col">
+          <span className="text-[12px] truncate font-medium text-ink leading-tight">{label}</span>
+          <span className={cn('text-[10px] font-mono leading-tight', broken ? 'text-warn' : 'text-inkfaint')}>
+            {broken ? '预览不可用' : size || '图片'}
+          </span>
+        </span>
+        <Expand size={12} className="shrink-0 text-inkfaint" />
+      </button>
+
+      {/*
+        弹窗必须 portal 到 body：对话列表是虚拟滚动，每个条目外层都带
+        `transform: translateY(...)`（VirtualList.tsx），而 position: fixed 的
+        Modal 落在带 transform 的祖先里会以该祖先为包含块 —— 弹窗会缩在消息行
+        内部、跟着列表一起滚走。portal 出去才真正盖住整个视口。
+      */}
+      {previewOpen && createPortal(
+        <Modal open onClose={() => setPreviewOpen(false)} title={label} width="max-w-4xl">
+          <div className="p-3">
+            {broken ? (
+              <div className="flex flex-col items-center justify-center gap-2 py-10 rounded-lg border border-edge bg-panel2/60 text-inkdim">
+                <ImageOff size={28} className="text-warn" />
+                <div className="text-[13px] font-medium text-ink">图片内容不可预览</div>
+                <div className="text-[11.5px] leading-relaxed max-w-sm text-center">
+                  服务端未能返回可解码的图片字节（内容可能已被清理或已损坏）。
+                  可用下方「下载原文件」确认原始数据。
+                </div>
+              </div>
+            ) : (
+              <img
+                src={url}
+                alt={label}
+                className="block max-w-full max-h-[70dvh] mx-auto object-contain rounded-lg bg-panel2"
+                onError={() => setBroken(true)}
+              />
+            )}
+            {!broken && size && (
+              <div className="mt-2 text-center text-[11px] text-inkfaint font-mono">{size}</div>
+            )}
+          </div>
+          {/* 备用入口：就地预览是主交互，新标签打开仅在需要「原图另存」时使用 */}
+          <div className="px-3 pb-3 flex items-center justify-center gap-2">
+            <a
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] text-inkdim hover:text-ink hover:bg-panel2 transition-colors"
+            >
+              <ExternalLink size={12} /> 在新窗口打开
+            </a>
+            <a
+              href={url}
+              download={label}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] text-inkdim hover:text-ink hover:bg-panel2 transition-colors"
+            >
+              <Download size={12} /> 下载原文件
+            </a>
+          </div>
+        </Modal>,
+        document.body,
+      )}
+    </>
+  )
+}
+
+/**
  * 单轮对话块（参照桌面端双轨容器模型）：
  * 「第 N 轮」分隔条 → 用户提问 → 执行过程抽屉（N 个步骤）→ 最终交付答复
  */
@@ -933,6 +1083,15 @@ function MessageItem({ msg, actions, runPhase, turnStartedAt, highlighted }: {
               </div>
             )}
             <div className="text-[14px] leading-relaxed text-ink whitespace-pre-wrap break-words">{msg.content}</div>
+            {/* 附件回显（气泡内、正文下方）：图片给缩略图，其他给可下载的文件芯片。
+                地址来自服务端内容寻址端点，同源请求自带会话 Cookie，无需额外凭证。 */}
+            {msg.attachments && msg.attachments.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {msg.attachments.map((a) => (
+                  <UserAttachmentChip key={a.hash} att={a} />
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>

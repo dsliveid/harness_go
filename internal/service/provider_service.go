@@ -96,6 +96,7 @@ func (s *ProviderService) Create(ctx context.Context, in model.Provider) (*model
 		BaseURL:   strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"),
 		APIKeyEnc: enc,
 		Models:    in.Models,
+		ModelCaps: in.ModelCaps,
 		Enabled:   in.Enabled,
 	}
 	if p.Models == nil {
@@ -124,6 +125,11 @@ func (s *ProviderService) Update(ctx context.Context, id string, in model.Provid
 	cur.Enabled = in.Enabled
 	if in.Models != nil {
 		cur.Models = in.Models
+	}
+	// ModelCaps 与 Models 同约定：nil = 本次未提供（保留库内既有映射），
+	// 非 nil（含空 map）= 显式覆盖。前端「只改名字」这类局部 PATCH 不会误清能力设置。
+	if in.ModelCaps != nil {
+		cur.ModelCaps = in.ModelCaps
 	}
 	if in.APIKey != "" {
 		enc, eErr := s.encrypt(in.APIKey)

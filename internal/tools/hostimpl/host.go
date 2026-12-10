@@ -43,6 +43,10 @@ type Options struct {
 	Snapshots toolapi.SnapshotStore
 	// Bundles 会话导出包（G：session-bundle；SetBundles 注入）。
 	Bundles toolapi.BundleStore
+	// Artifacts 会话视觉资产（2026-12：browser_screenshot 中间产物；SetArtifacts 注入）。
+	//
+	// 可选能力：未注入时 Artifacts() 返回 nil，插件据此走显式 path 或诚实报错。
+	Artifacts toolapi.ArtifactStore
 	// ToolSpecsFn 工具规格读取源（lookup_tool 的 schema 真源；SetToolSpecs 注入）。
 	// 接 registry.Specs —— 直接读注册表，不另建副本。
 	ToolSpecsFn func() []toolapi.Spec
@@ -174,6 +178,18 @@ func (h *Host) SetSnapshots(st toolapi.SnapshotStore) { h.opts.Snapshots = st }
 
 // SetBundles 后置注入会话导出包（阶段 G）。
 func (h *Host) SetBundles(st toolapi.BundleStore) { h.opts.Bundles = st }
+
+// SetArtifacts 后置注入会话视觉资产存储（2026-12：browser_screenshot 中间产物）。
+//
+// 刻意允许 nil（未注入时 Artifacts() 返回 nil）：资产化是**增强**而非必需能力，
+// 未接线时 browser_screenshot 退化为「必须显式传 path」，不会静默改写工作区。
+func (h *Host) SetArtifacts(st toolapi.ArtifactStore) { h.opts.Artifacts = st }
+
+// Artifacts 实现 toolapi.Host。
+//
+// 与 Snapshots/Bundles 不同，未注入时返回 **nil 而非 stub**：
+// 插件据此分支（nil = 该部署没有资产化能力），比调用一个必然失败的方法更清晰。
+func (h *Host) Artifacts() toolapi.ArtifactStore { return h.opts.Artifacts }
 
 // Bundles 实现 toolapi.Host（阶段 G 填实；未注入时诚实报错）。
 func (h *Host) Bundles() toolapi.BundleStore {

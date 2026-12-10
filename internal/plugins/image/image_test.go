@@ -152,7 +152,7 @@ func TestManifestTierAndRisk(t *testing.T) {
 		"save_image":      {toolapi.TierOnDemand, toolapi.RiskWrite},
 		"read_image_meta": {toolapi.TierOnDemand, toolapi.RiskReadonly},
 		"generate_image":  {toolapi.TierOnDemand, toolapi.RiskWrite},
-		"recognize_image": {toolapi.TierOnDemand, toolapi.RiskReadonly},
+		"recognize_image": {toolapi.TierDeferred, toolapi.RiskReadonly},
 	}
 	for _, spec := range Manifest().Tools {
 		w, ok := want[spec.Name]

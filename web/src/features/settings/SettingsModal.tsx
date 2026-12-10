@@ -44,28 +44,30 @@ export function SettingsModal() {
 
   // 取消：丢弃草稿并关闭
   const cancel = () => {
-    endEdit(false)
+    void endEdit(false)
     setSettings(false)
   }
 
-  // 应用：只保存生效，不关闭弹窗
+  // 应用：只保存生效，不关闭弹窗（失败不弹成功，草稿保留）
   const apply = async () => {
     setSaving(true)
     try {
-      await applyDraft()
-      toast('success', '设置已应用')
+      const ok = await applyDraft()
+      if (ok) toast('success', '设置已应用')
     } finally {
       setSaving(false)
     }
   }
 
-  // 保存：保存并关闭
+  // 保存：保存并关闭（必须等服务端结果：失败不关窗、不弹成功）
   const save = async () => {
     setSaving(true)
     try {
-      endEdit(true)
-      setSettings(false)
-      toast('success', '设置已保存')
+      const ok = await endEdit(true)
+      if (ok) {
+        setSettings(false)
+        toast('success', '设置已保存')
+      }
     } finally {
       setSaving(false)
     }

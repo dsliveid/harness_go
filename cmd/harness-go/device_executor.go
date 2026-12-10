@@ -48,6 +48,8 @@ func (e *deviceTaskExecutor) Execute(ctx context.Context, task tools.DeviceTask)
 		Timeout:     task.Timeout,
 		// 会话工作区根原样透传（仅作端侧 glob/grep 默认扫描基准，不是授权）。
 		WorkspaceRoot: task.WorkspaceRoot,
+		// 会话 ID 原样透传（仅作端侧缓存目录隔离，不是授权）。
+		SessionID: task.SessionID,
 		OnProgress: func(p device.TaskProgressPayload) {
 			if task.OnProgress != nil {
 				task.OnProgress(p.Chunk)

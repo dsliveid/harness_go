@@ -462,6 +462,22 @@ type TaskDispatchPayload struct {
 	//
 	// 为空（omitempty 不出现）表示「服务端没有可下发的会话根」，端侧行为与改造前一致。
 	WorkspaceRoot string `json:"workspace_root,omitempty"`
+	// SessionID 会话 ID（2026-12，截图资产化需要）。
+	//
+	// 唯一用途：端侧把浏览器截图等**中间产物**落到「会话隔离域」
+	// （`<data>/sessions/<session_id>/artifacts/...`），而不是用户项目目录。
+	//
+	// 为什么必须由服务端下发：端侧只认识 run_id / tool_event_id，二者都是
+	// **一次性**标识（每次调用唯一），拿它们当目录名会让每张截图各占一个目录，
+	// 配额淘汰（按会话滚动保留 N 张）完全失效。
+	//
+	// 🚨 与 WorkspaceRoot 一样，它**不是**授权：只决定「缓存文件落到哪个子目录」，
+	// 不参与任何白名单判定；端侧必须对取值做严格校验（拒绝路径分隔符 / 上跳段），
+	// 绝不允许服务端用这个字段把写入引出 artifacts 根。
+	//
+	// 为空（omitempty 不出现）表示旧服务端：端侧回落到以 run_id 派生的临时会话键，
+	// 行为可降级但不报错（旧端侧亦忽略未知字段，双向兼容）。
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // TaskProgressPayload 执行进度（C-4；端侧只产事件，不落库）。

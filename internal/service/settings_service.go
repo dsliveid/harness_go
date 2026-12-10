@@ -21,6 +21,20 @@ import (
 // 运行时由 ProviderResolver 在 model_ref 为空/"default" 时消费（见 provider_resolver.go）。
 const settingsKeyDefaultModel = "agent.default_model"
 
+// 图像 / 决策能力槽位（设置 → 能力模型）。
+//
+// 与 settingsKeyDefaultModel 同构：前端落库为 `<providerID>/<modelID>`，运行时由
+// ImageProviderResolver 每次调用时动态读取（改完界面设置即生效，不需要重启进程）。
+//
+//	settingsKeyImageModel    图像生成槽位（generate_image）
+//	settingsKeyVisionModel   图像理解槽位（recognize_image）
+//	settingsKeyDecisionModel 决策/规划槽位（当前由前端落库，运行时消费方见后续迭代）
+const (
+	settingsKeyVisionModel   = "agent.vision_model"
+	settingsKeyImageModel    = "agent.image_model"
+	settingsKeyDecisionModel = "agent.decision_model"
+)
+
 // settingsKeyDisabledSOPs 用户关闭的工程规范 ID 列表（`["safe_code_edit", ...]`）。
 //
 // 为什么是 settings 键而不是 SOP 目录里的字段：开关属于**用户配置**（随账号/工作区走），
@@ -58,8 +72,13 @@ var settingsWhitelist = map[string]bool{
 	"agent.max_steps":       true,
 	settingsKeyDisabledSOPs: true,
 	settingsKeyPlanMode:     true,
-	"tools.tiers":           true,
-	"storage.quota_warn":    true,
+	// 图像/决策能力槽位：不加白名单的话 Patch 直接 400，界面表现为
+	// 「选好模型点保存没反应」——这正是 recognize_image 永远报未启用的第一层原因。
+	settingsKeyVisionModel:   true,
+	settingsKeyImageModel:    true,
+	settingsKeyDecisionModel: true,
+	"tools.tiers":            true,
+	"storage.quota_warn":     true,
 	// 报文抓取档位与保留天数：白名单不放开的话 Patch 会直接拒写，
 	// 界面上就会表现为「改了档位但保存无反应」。
 	settingsKeyLogSnapshotMode:  true,
@@ -155,6 +174,41 @@ var settingsValidators = map[string]func(json.RawMessage) error{
 		return invalidArg("%s 取值非法: %q（合法值: standard|always_plan|always_proceed）",
 			settingsKeyPlanMode, mode)
 	},
+	settingsKeyVisionModel:   validateModelSlot(settingsKeyVisionModel),
+	settingsKeyImageModel:    validateModelSlot(settingsKeyImageModel),
+	settingsKeyDecisionModel: validateModelSlot(settingsKeyDecisionModel),
+}
+
+// validateModelSlot 能力模型槽位的**形态**校验器：合法值为 ""（未设置）或
+// `<providerID>/<modelID>`。
+//
+// 为什么只校验形态、不查库：校验器签名只有值、没有 ctx 与 store 句柄，查库会
+// 把配置写入路径和数据库耦合在一起（且写入时厂商可能即将被改名）。库内命中校验
+// 由消费方（ImageProviderResolver / ProviderResolver）在解析时做，解析不到即回退。
+//
+// 为什么只按**第一个** `/` 切分：模型名本身可能含斜杠（如 `openai/gpt-4o-mini`
+// 的 `gpt-4o-mini` 之外，还有 `Qwen/Qwen-Image` 这类带组织前缀的模型 ID），
+// 因此只需保证「第一段是厂商 ID、剩下的整体是模型名」两段都非空。
+func validateModelSlot(key string) func(json.RawMessage) error {
+	return func(v json.RawMessage) error {
+		var ref string
+		if err := json.Unmarshal(v, &ref); err != nil {
+			return invalidArg("%s 必须是字符串（形如 providerID/modelID 或空串）", key)
+		}
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			// 空串 = 显式清空槽位（回退 env 兜底），合法。
+			return nil
+		}
+		i := strings.Index(ref, "/")
+		if i <= 0 || i == len(ref)-1 {
+			return invalidArg("%s 取值非法: %q（应为 providerID/modelID 或空串）", key, ref)
+		}
+		if strings.TrimSpace(ref[:i]) == "" || strings.TrimSpace(ref[i+1:]) == "" {
+			return invalidArg("%s 取值非法: %q（厂商与模型均不可为空）", key, ref)
+		}
+		return nil
+	}
 }
 
 // sopCatalogIDs 原生 SOP 目录的全部规则 ID（单次启动算一次即可，目录是编译期常量）。

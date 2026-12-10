@@ -89,12 +89,15 @@ func newTestServerWithDevices(t *testing.T) (*httptest.Server, string, *service.
 	}
 
 	sessionSvc := service.NewSessionService(mainStore, sessionStore)
+	// 对话附件：装配到 RunService 与路由，供集成测试走真实上传→发送链路。
+	attachmentSvc := service.NewAttachmentService(service.AttachmentServiceOptions{DataDir: dir})
 	runSvc := service.NewRunService(service.RunServiceOptions{
-		Main:       mainStore,
-		Sessions:   sessionStore,
-		Engine:     engine,
-		SystemBase: "你是测试助手",
-		Gate:       gate, // B-3：审批决策端点
+		Main:        mainStore,
+		Sessions:    sessionStore,
+		Engine:      engine,
+		SystemBase:  "你是测试助手",
+		Gate:        gate, // B-3：审批决策端点
+		Attachments: attachmentSvc,
 	})
 	maintenanceSvc := service.NewMaintenanceService(mainStore, sessionStore, runSvc, gate.PendingCount)
 
@@ -150,6 +153,8 @@ func newTestServerWithDevices(t *testing.T) (*httptest.Server, string, *service.
 		Projects:    service.NewProjectService(mainStore),
 		// 工作空间域：删除语义（migrate_refs）与「移除后刷新复活」回归依赖它装配。
 		Workspaces: service.NewWorkspaceService(mainStore, deviceHub),
+		// 对话附件端点（上传/下载）依赖它。
+		Attachments: attachmentSvc,
 		// 核心 SOP：出厂内置 + 运行时覆盖（dataDir 即 t.TempDir，天然隔离）。
 		// 与生产装配同口径：启停与规划模式来自 settings 表（后置注入）。
 		SOP:  sopSvc,

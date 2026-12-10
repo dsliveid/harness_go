@@ -1152,13 +1152,35 @@ paths:
               type: object
               required: [input]
               properties:
-                input: { type: string }
+                input:
+                  type: string
+                  description: |
+                    本轮用户正文。允许为空串——**但必须同时带附件**（粘贴截图后直接回车的主流场景），
+                    此时服务端会补一句占位正文「（请查看以下附件）」再送模型。
                 model_ref: { type: string }
                 device_id:
                   type: string
                   description: |
                     执行端设备（C-6，可选）。非空表示该 Run 以该设备为会话租约持有者，
                     抢占旧端并使其 epoch+1 且收到 `lease.revoked`；缺省/空串 = 服务端本地执行面。
+                attachments:
+                  type: array
+                  description: |
+                    本轮附件（对话框粘贴的截图 / 选中的文件）。前端必须**先调
+                    `POST /api/v1/attachments` 拿到 hash** 再放进这里。
+                    服务端做 fail-closed 存在性校验：任一 hash 未上传 → 400 拒绝整轮
+                    （绝不把死链写进消息记录）。
+                    附件清单会被渲染进本轮模型输入（文件名/类型/体积/服务端路径），
+                    使模型能用 read_file / recognize_image 主动读取；
+                    消息正文 `input` 保持用户原文，不被清单污染。
+                  items:
+                    type: object
+                    required: [hash]
+                    properties:
+                      hash: { type: string, pattern: "^[a-f0-9]{64}$" }
+                      name: { type: string }
+                      size: { type: integer, format: int64 }
+                      mime: { type: string }
       responses:
         "202":
           description: 已受理
@@ -2883,6 +2905,62 @@ paths:
         "401": { description: 未鉴权 }
         "404": { description: CAS 中不存在该内容 }
         "503": { description: 制品子系统未接入 }
+  /api/v1/attachments:
+    post:
+      tags: [attachments]
+      summary: 上传对话附件（对话框粘贴截图 / 选择文件）
+      description: |
+        请求体**就是附件二进制本身**（非 multipart）：前端可直接 `fetch(url, {body: file})`，
+        服务端用 LimitReader 边读边算 sha256 边落盘，超大附件不会瞬间打爆内存。
+
+        元信息走请求头：
+        - `Content-Type`：附件 MIME（可选，缺失时服务端按文件名扩展名推断）
+        - `X-Attachment-Name`：原始文件名（可选，**需 URL 编码**以避免非 ASCII 头乱码）
+
+        存储为内容寻址（`data/attachments/<sha256 前两位>/<sha256>`，同内容自动去重）。
+        返回的 `hash` 即后续 `POST /sessions/{sid}/runs` 的 `attachments[].hash` 凭据。
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "201":
+          description: 上传成功，返回内容寻址元信息
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hash, name, size]
+                properties:
+                  hash: { type: string, pattern: "^[a-f0-9]{64}$", description: 内容 sha256 }
+                  name: { type: string, description: 归一化后的文件名（去路径段 + 截断） }
+                  size: { type: integer, format: int64, description: 字节数 }
+                  mime: { type: string, description: 归一化后的 MIME }
+        "400": { description: 内容为空 / 超过体积上限（默认 32MB） }
+        "401": { description: 未鉴权 }
+        "503": { description: 附件子系统未接线 }
+  /api/v1/attachments/{hash}:
+    get:
+      tags: [attachments]
+      summary: 取附件二进制流（图片缩略图 / 文件下载）
+      description: |
+        响应 `Content-Disposition: inline`（图片要在消息气泡里直接渲染，attachment 会强制下载），
+        `Content-Type` 按真实字节嗅探，并带 `X-Content-Type-Options: nosniff` 与
+        `Content-Security-Policy: sandbox`（防「把 HTML 改名成 png 上传」被执行）。
+        `Cache-Control: private, max-age=31536000, immutable`：内容寻址即字节永不改变。
+      parameters:
+        - { name: hash, in: path, required: true, schema: { type: string, pattern: "^[a-f0-9]{64}$" } }
+      responses:
+        "200":
+          description: 附件二进制流
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "400": { description: hash 非法（非 64 位十六进制，含路径穿越尝试） }
+        "401": { description: 未鉴权 }
+        "404": { description: 附件不存在 }
+        "503": { description: 附件子系统未接线 }
   /api/v1/sessions/{sid}/export:
     get:
       tags: [artifacts]

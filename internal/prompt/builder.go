@@ -66,6 +66,12 @@ type Input struct {
 	MemoryTail  string
 	DynamicTail string // 动态内容（检索结果/运行时锚注），**必须置尾**
 	UserInput   string // 本轮用户输入
+	// UserParts 本轮 user 消息的多模态片段（图片等）。
+	//
+	// 为什么需要：OpenAI 兼容协议里图片只能以 content 数组的 image_url 片段传入，
+	// 纯文本 Content 永远承载不了图片字节 —— 这是「用户发了图，模型看不见」的根因。
+	// 为空时（文本对话、多模态未启用）行为与改造前逐字节一致，不影响前缀缓存。
+	UserParts []llm.ContentPart
 }
 
 // Breakdown token 四段明细（UI 与日志都要可见）。
@@ -208,8 +214,10 @@ func (b *Builder) Build(in Input) BuildResult {
 	msgs := make([]llm.Message, 0, len(history)+1)
 	msgs = append(msgs, history...)
 	// 本轮无用户输入（如工具回灌后的续轮）时不追加空 user 消息
-	if userContent != "" {
-		msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: userContent})
+	// 🚨 判据必须包含 UserParts：只有图片、正文为空的轮次（粘贴截图直接发送）若只看
+	// userContent 就会整轮丢掉图片 —— 这正是「图发出去了，模型说没收到」的另一种形态。
+	if userContent != "" || len(in.UserParts) > 0 {
+		msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: userContent, Parts: in.UserParts})
 	}
 
 	toolSpecs := make([]llm.ToolSpec, 0, len(core)+len(promoted))

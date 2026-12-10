@@ -53,7 +53,7 @@ export const toolList: ToolInfo[] = [
 // 纯服务端能力（如子 Agent / 子进程编排）标注不可安装，客户端仅通过 API 代理调用。
 export const toolInstallMeta: Record<ToolGroup, ToolInstallMeta> = {
   file: { installable: true, mode: '随包内置', deps: ['仅标准库'], note: '纯本地文件系统操作，随客户端包体发布，无需额外下载。', platforms: { windows: true, linux: true, mobile: true } },
-  net: { installable: true, mode: '按需下发', deps: ['network'], note: '网页抓取随包内置；图片工具只做落盘校验与元信息读取，不提供生成 / 像素识别（需图像模型槽位，provider 面暂无 capability 路由）。', platforms: { windows: true, linux: true, mobile: true } },
+  net: { installable: true, mode: '按需下发', deps: ['network'], note: '网页抓取随包内置；图片工具含落盘校验、元信息读取，以及 generate_image / recognize_image（依赖「设置 → 模型」的 image / vision 槽位，服务端专属执行）。', platforms: { windows: true, linux: true, mobile: true } },
   plan: { installable: true, mode: '随包内置', deps: ['fs_write'], note: '任务清单与执行计划状态落服务端 .harness/，各端共用同一状态源。', platforms: { windows: true, linux: true, mobile: true } },
   memory: { installable: true, mode: '随包内置', deps: ['fs_write'], note: '记忆落本地 .harness/memory/，多端通过同步协议合并，避免双写冲突。', platforms: { windows: true, linux: true, mobile: true } },
   agent: { installable: false, mode: '不可安装', deps: [], note: '子 Agent / 协作者依赖服务端调度与并发信号量，任何客户端都不安装，仅通过 API 代理调用。', platforms: { windows: false, linux: false, mobile: false } },
@@ -80,8 +80,10 @@ export const toolInstallOverrides: Record<string, {
   edit_file: { platforms: { windows: true, linux: true, mobile: true }, note: '移动端写入受沙箱目录限制（仅工作区根内）。' },
   browser_probe: { mode: '按需下发', deps: ['chromium'], platforms: { windows: true, linux: true, mobile: false }, note: '探测本机无头浏览器能力；仅 PC 端可安装，移动端走服务端代理。' },
   browser_text: { mode: '按需下发', deps: ['chromium'], platforms: { windows: true, linux: true, mobile: false }, note: '无头打开 URL 取渲染后文本快照（一期仅文本，不含点击/截图）；仅 PC 端可安装。' },
-  save_image: { mode: '按需下发', deps: ['fs_write'], platforms: { windows: true, linux: true, mobile: true }, note: '仅落盘校验（魔数 + 尺寸），不生成图片。' },
-  read_image_meta: { mode: '按需下发', deps: ['fs_read'], platforms: { windows: true, linux: true, mobile: true }, note: '只读元信息，不经像素识别。' },
+  save_image: { mode: '按需下发', deps: ['fs_write'], platforms: { windows: true, linux: true, mobile: true }, note: '仅落盘校验（魔数 + 尺寸）；生成走 generate_image，不在此工具内。' },
+  read_image_meta: { mode: '按需下发', deps: ['fs_read'], platforms: { windows: true, linux: true, mobile: true }, note: '只读元信息，不解码像素；像素级理解走 recognize_image。' },
+  generate_image: { mode: '按需下发', deps: ['network'], platforms: { windows: true, linux: true, mobile: true }, note: '服务端专属执行：按「设置 → 模型」的 image 槽位调用图像生成模型，结果过魔数校验后落工作区。' },
+  recognize_image: { mode: '按需下发', deps: ['network'], platforms: { windows: true, linux: true, mobile: true }, note: '服务端专属执行：按「设置 → 模型」的 vision 槽位调用多模态模型识别工作区图片。' },
   save_skill: { platforms: { windows: true, linux: true, mobile: false }, note: '技能沉淀需本地文件写入与脚本运行时，移动端仅支持安装现成技能。' },
 }
 

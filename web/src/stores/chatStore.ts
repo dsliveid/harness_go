@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import type {
-  Approval, DataScope, Message, Run, ToolCall,
+  Approval, Attachment, DataScope, Message, Run, ToolCall,
 } from '../types'
 import { api, type Decision, type RunHandle, type StreamEvent } from '../lib/api'
 import type { ActiveRunDTO } from '../lib/apiTypes'
@@ -228,7 +228,7 @@ interface ChatState {
   // 输入框草稿（供撤回 / 重新引用回填）
   draft: string
   setDraft: (text: string) => void
-  send: (input: string) => void
+  send: (input: string, attachments?: Attachment[]) => void
   stop: () => void
   retry: () => void
   editResend: (msgId: string, content: string) => void
@@ -786,7 +786,7 @@ export const useChat = create<ChatState>((set, get) => {
     return h
   }
 
-  const startRun = (input: string) => {
+  const startRun = (input: string, attachments?: Attachment[]) => {
     const sessionId = useSessions.getState().currentId
     const session = useSessions.getState().sessions.find((s) => s.id === sessionId)
     // 离线守卫（口径 1，2026-11）：只要归属执行面离线，**任何**发起新 Run 的入口一律拒绝
@@ -827,6 +827,9 @@ export const useChat = create<ChatState>((set, get) => {
     const userMsg: Message = {
       id: `mu-${now}`, sessionId, runId, seq: maxSeq + 1, turnSeq: maxTurn + 1,
       role: 'user', content: input, createdAt: now,
+      // 附件随乐观消息一起上屏：用户点发送后立刻能看到自己发的图，
+      // 而不是等下一轮 DB 快照回来才「突然出现」。
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
     }
     const assistantMsg: Message = {
       id: `ma-${now}`, sessionId, runId, seq: maxSeq + 2, turnSeq: maxTurn + 1,
@@ -874,6 +877,7 @@ export const useChat = create<ChatState>((set, get) => {
         sessionId,
         input,
         modelRef,
+        attachments,
         onEvent: onStreamEvent,
         onResync: () => {
           // 新建 Run 的 resync 与恢复路径共用 attachToRun 的对齐逻辑；
@@ -1275,16 +1279,24 @@ export const useChat = create<ChatState>((set, get) => {
       }
     },
 
-    send: (input) => {
+    send: (input, attachments) => {
       const text = input.trim()
-      if (!text) return
+      // 只有附件也能发送（粘贴截图直接回车）：正文为空但有附件时放行，
+      // 否则用户视角就是「粘贴了图按回车没反应」。
+      const atts = attachments && attachments.length > 0 ? attachments : undefined
+      if (!text && !atts) return
       // 会话归属守卫（P0-2）：只有**当前会话**确有进行中的 Run 才转引导。
       // 仅看全局 streaming 会把 B 会话的消息当引导发给 A 的 runId（串台）。
       if (isStreamingCurrentSession()) {
+        // 引导通道（sendGuidance）只传文本，附件无处安放：明确告知而不是静默吞掉。
+        if (atts) {
+          useUI.getState().toast('warn', '运行中无法携带附件，请等本轮结束或点停止后再发送')
+          return
+        }
         get().guide(text)
         return
       }
-      startRun(text)
+      startRun(text, atts)
     },
 
     stop: () => {

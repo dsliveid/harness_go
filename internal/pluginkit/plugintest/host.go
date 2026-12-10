@@ -32,6 +32,12 @@ type Host struct {
 	SnapshotFn func() toolapi.SnapshotStore
 	// BundleFn 可注入的会话导出包（nil = 内存记录桩）。
 	BundleFn func() toolapi.BundleStore
+	// ArtifactFn 可注入的会话视觉资产存储（2026-12）。
+	//
+	// nil = **不接线**（返回 nil，模拟「该部署未启用资产中台」）。
+	// 刻意不提供内存桩：browser_screenshot 的降级分支（退回 base64）本身就需要被测到，
+	// 一个永远成功的假实现会让那条分支永远跑不到。
+	ArtifactFn func() toolapi.ArtifactStore
 	// ProgressCh 收集 tool.progress 推送（nil = 不收集）。
 	ProgressCh chan string
 
@@ -104,6 +110,18 @@ func (h *Host) Bundles() toolapi.BundleStore {
 		return h.BundleFn()
 	}
 	return h.bundleStub()
+}
+
+// Artifacts 实现 toolapi.Host（2026-12）。
+//
+// 未注入时返回 **nil**（不是桩）：与 hostimpl 同口径 —— nil 表示「该部署没有
+// 资产中台」，插件据此走 base64 降级分支。这条分支必须能被测试覆盖，
+// 所以这里刻意不提供"永远成功"的假实现。
+func (h *Host) Artifacts() toolapi.ArtifactStore {
+	if h.ArtifactFn != nil {
+		return h.ArtifactFn()
+	}
+	return nil
 }
 
 // ---------- toolapi.Workspace ----------

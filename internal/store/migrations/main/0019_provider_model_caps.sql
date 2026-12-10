@@ -1,0 +1,27 @@
+-- 0019 厂商模型能力映射：为每个模型 id 保存能力列表（chat/vision/image/decision）。
+--
+-- 背景（2026-12 实测缺陷）：
+--   Web 端设置界面「为对话模型设置视觉能力」勾选后刷新即丢失。根因是提交体把
+--   模型从 [{id, capabilities, ...}] 扁平化成 models: string[]，后端 model.Provider
+--   只有 Models []string，capabilities 无处存储；读回时前端再硬编码 ['chat']。
+--   能力是运行时选型的唯一依据（视觉槽位要挑一个有 vision 的模型），丢了就等于
+--   用户设置被静默忽略。
+--
+-- 🚨 为什么是「并列加列」而不是把 models_json 改成对象数组
+--   models_json 存的是**纯字符串数组**，已被 ProviderResolver、连通测试、前端模型
+--   清单等多处消费。把它换成 [{id,capabilities}] 会连锁破坏所有消费方与既有数据
+--   （存量行是字符串数组，解析直接报错）。新增一列映射表，两个维度各自纯净：
+--     · models_json  ——「有哪些模型」（有序，决定下拉顺序）
+--     · model_caps_json ——「每个模型能干什么」（映射，缺键 = 仅 chat 的旧语义）
+--
+-- 🚨 为什么默认 '{}' 且 NOT NULL、为什么不做回填
+--   空对象语义 = 「没有任何模型声明额外能力」，即存量厂商全部退化为历史行为
+--   （chat only）。因此**无需任何 UPDATE 回填**，旧数据天然向后兼容；
+--   只有保存过能力映射的厂商才会有非空内容。
+--
+-- 铁律（迁移规范，见 0008 与 0015 文件头）：
+--   1. 已发布的迁移文件**永不修改**，任何变更只能追加新的 NNNN_xxx.sql；
+--   2. 本文件由 applyMigrations 在**独立事务**内执行，SQL 内严禁出现 BEGIN/COMMIT；
+--   3. ALTER TABLE ... ADD COLUMN 不可重复执行，仅靠版本号保证只跑一次。
+
+ALTER TABLE providers ADD COLUMN model_caps_json TEXT NOT NULL DEFAULT '{}';

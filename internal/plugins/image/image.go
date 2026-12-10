@@ -235,7 +235,7 @@ func invokeRecognize(ctx context.Context, host toolapi.Host, call *toolapi.Call)
 	}
 	prov := imageProvider(host)
 	if prov == nil {
-		return pluginkit.ErrorResult("recognize_image: 图像能力未启用（未配置图像模型 provider）"), nil
+		return pluginkit.ErrorResult("recognize_image: 图像能力未启用（未配置图像模型 provider）；请在「设置 → 模型」里配置视觉模型（agent.vision_model 槽位），或给某厂商的模型勾选 vision 能力以便自动推断，也可配置环境变量 HARNESS_IMAGE_BASE_URL"), nil
 	}
 	data, err := host.Workspace().ReadFile(ctx, args.Path)
 	if err != nil {

@@ -33,6 +33,11 @@ type Host interface {
 	Tasks() TaskManager
 	// Snapshots 文件快照与回滚引用。
 	Snapshots() SnapshotStore
+	// Artifacts 会话视觉资产（browser_screenshot 等中间产物的落点，2026-12）。
+	//
+	// 未接线时返回 nil：插件必须据此走显式 path 或返回可归因错误，
+	// 绝不可静默把中间产物写进用户工作区。
+	Artifacts() ArtifactStore
 	// Bundles 会话导出包（session-bundle 插件入口；内核执行体在 service 层）。
 	Bundles() BundleStore
 }
@@ -449,6 +454,61 @@ type SnapshotOpt struct {
 // 才有两个方向可走。内核实装同时实现 SnapshotStore 与本接口。
 type SnapshotRegistrar interface {
 	CreateAnchored(ctx context.Context, paths []string, opt SnapshotOpt) (SnapshotRef, error)
+}
+
+// ============ 会话视觉资产（2026-12，参照 harness_mini artifacts）============
+
+// Artifact 一张会话级视觉资产的元数据。
+//
+// 字段口径逐字对齐老版本 `harness_mini/src-tauri/src/artifacts/types.rs` 的
+// `SessionArtifact`：Agent 侧只拿**路径**（不拿图片字节），因此这里不提供
+// 读取方法——需要看内容时走 recognize_image。
+type Artifact struct {
+	// ID 资产唯一标识（一次写入一个）。
+	ID string
+	// SessionID 归属会话。
+	SessionID string
+	// Hash 全量 SHA-256（内容寻址指纹，同内容恒同 hash）。
+	Hash string
+	// FileName 语义化展示名（如 browser_0af81c9b.png）。
+	FileName string
+	// OriginalPath 原图**绝对路径**。
+	OriginalPath string
+	// ThumbnailPath 缩略图绝对路径（生成失败时为空串）。
+	ThumbnailPath string
+	// MimeType 如 image/png。
+	MimeType string
+	// ByteSize 原始字节大小。
+	ByteSize int64
+	// CreatedAt 创建时间（毫秒时间戳）。
+	CreatedAt int64
+}
+
+// ArtifactStore 会话视觉资产存储（browser_screenshot 等**中间产物**的落点）。
+//
+// ## 为什么需要它（而不是直接写工作区）
+//
+// 截图是 Agent「自己看一眼页面」的中间产物，不是用户要交付的代码。写进工作区会：
+//   - 污染用户仓库（用户下次 git status 看到一堆没写过的 PNG）；
+//   - 被 Agent 自己的 glob/grep 扫回来（`shots` 不在剪枝表里）→ 白吃 token；
+//   - 无限增长（没有配额治理）。
+//
+// ## 契约要点（与老版本一致，勿单方面简化）
+//
+//   - **会话隔离域**：`<data>/sessions/<sid>/artifacts/`，绝不落在工作区；
+//   - **CAS 去重**：同内容只占一份磁盘，重复写入不改 mtime；
+//   - **缩略图**旁路生成，失败**不得**导致截图失败；
+//   - **滚动配额**：每会话默认保留 20 张，超出按 mtime 淘汰最早的。
+//
+// 未注入（nil）= 该部署不支持资产化：插件必须返回可归因错误或退化到显式 path，
+// 绝不可静默改写工作区。
+type ArtifactStore interface {
+	// StoreScreenshot 存储一张截图并返回元数据。
+	//
+	// stepTag 是语义化前缀（如 "browser"），用于展示名；空值按 "shot"。
+	StoreScreenshot(ctx context.Context, sessionID string, data []byte, stepTag string) (Artifact, error)
+	// PurgeSession 会话删除/归档时清空其资产目录。
+	PurgeSession(ctx context.Context, sessionID string) error
 }
 
 // BundleInfo 会话导出包信息。

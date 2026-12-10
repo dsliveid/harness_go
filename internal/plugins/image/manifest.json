@@ -32,9 +32,9 @@
     },
     {
       "name": "recognize_image",
-      "description": "识别/描述工作区图片的内容（多模态视觉理解，返回文本）",
+      "description": "识别/描述工作区图片的内容（多模态视觉理解，返回文本）。模型可直接调用；若主模型无视觉能力则依赖视觉模型槽位（设置 → 模型）服务端识别",
       "schema_json": {"type":"object","properties":{"path":{"type":"string","description":"工作区相对图片路径（必填）"},"question":{"type":"string","description":"对图片提出的问题，缺省为「请描述这张图片的内容」"}},"required":["path"]},
-      "tier": "on_demand",
+      "tier": "deferred",
       "risk": "readonly"
     }
   ]

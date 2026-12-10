@@ -107,6 +107,12 @@ type TaskRequest struct {
 	// 服务端只保证形状合法（绝对路径、无 ".." 段），绝不跨机 stat。
 	// 为空 = 不下发（omitempty 使旧端侧可原样解析）。
 	WorkspaceRoot string
+	// SessionID 会话 ID（2026-12，截图资产化需要）。
+	//
+	// 仅用于端侧把中间产物落到**会话隔离域**（artifacts），而不是用户项目目录。
+	// 🚨 不是授权：不参与任何白名单判定，端侧负责校验取值形状。
+	// 为空 = 不下发（旧端侧忽略，端侧回落 run_id 派生的临时键）。
+	SessionID string
 	// OnProgress 进度回调（可选；为 nil 时用 Dispatcher 级回调）。
 	OnProgress func(TaskProgressPayload)
 }
@@ -394,6 +400,8 @@ func (d *Dispatcher) sendToCandidates(ctx context.Context, task *pendingTask, re
 			// 会话工作区根按原样透传（已由执行面路由做过形状校验），
 			// 为空则 omitempty 不出现该键 → 旧端侧/旧服务端双向兼容。
 			WorkspaceRoot: req.WorkspaceRoot,
+			// 会话 ID 同理：仅用于端侧缓存目录隔离（截图等中间产物），不是授权。
+			SessionID: req.SessionID,
 		})
 		// 信封层也带 run_id（协议形状已冻结，两处冗余便于端侧路由）
 		env.RunID = req.RunID

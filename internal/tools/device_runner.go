@@ -49,6 +49,12 @@ type DeviceTask struct {
 	// 🚨 不是授权：端侧 Policy 三闸仍独立判定归属，不可解析即丢弃告警。
 	// 为空表示服务端未取到根（或解析器未装配），端侧行为与改造前一致。
 	WorkspaceRoot string
+	// SessionID 会话 ID（2026-12，截图资产化需要）。
+	//
+	// 端侧用它把浏览器截图等中间产物落到会话隔离域（artifacts），
+	// 而不是用户项目目录。为空时端侧回落到 run_id 派生的临时键。
+	// 🚨 不是授权：只决定缓存子目录，不参与任何白名单判定。
+	SessionID string
 	// OnProgress 进度回调（可选；端侧只产事件，不落库）。
 	OnProgress func(chunk string)
 }
@@ -212,6 +218,8 @@ func (r *Runner) tryDevice(ctx context.Context, spec toolapi.Spec, req agent.Too
 		// 只在真正要派发端侧时才解析（上面的 Online() 闸已挡住无设备场景），
 		// 避免纯本地执行时多打一次会话/工作空间查询。
 		WorkspaceRoot: r.sessionWorkspaceRoot(ctx, req.SessionID),
+		// 会话 ID：让端侧把截图等中间产物落到会话隔离域（不是用户项目目录）。
+		SessionID: req.SessionID,
 	})
 	switch {
 	case res.Degraded:
@@ -253,6 +261,8 @@ func (r *Runner) runOnDevice(ctx context.Context, spec toolapi.Spec, req agent.T
 		DeviceID: deviceID,
 		// 同 tryDevice：工作区根仅作端侧默认扫描基准，不是授权。
 		WorkspaceRoot: r.sessionWorkspaceRoot(ctx, req.SessionID),
+		// 同 tryDevice：会话 ID 仅用于端侧缓存目录隔离，不是授权。
+		SessionID: req.SessionID,
 	})
 	switch {
 	case errors.Is(err, ErrDeviceTaskInFlight):

@@ -103,6 +103,10 @@ type providerReq struct {
 	APIKey  string   `json:"api_key"`
 	Models  []string `json:"models"`
 	Enabled *bool    `json:"enabled"`
+	// ModelCaps 模型 id → 能力列表（chat/vision/image/decision）。
+	// 缺省（旧前端不传）= nil，落库为 '{}'，语义等同「全部模型仅 chat」，
+	// 与迁移 0019 之前的存量厂商完全一致，故旧提交体无需改造即可继续工作。
+	ModelCaps map[string][]string `json:"model_caps"`
 }
 
 func (req providerReq) toModel() model.Provider {
@@ -111,11 +115,12 @@ func (req providerReq) toModel() model.Provider {
 		enabled = *req.Enabled
 	}
 	return model.Provider{
-		Name:    req.Name,
-		BaseURL: req.BaseURL,
-		APIKey:  req.APIKey,
-		Models:  req.Models,
-		Enabled: enabled,
+		Name:      req.Name,
+		BaseURL:   req.BaseURL,
+		APIKey:    req.APIKey,
+		Models:    req.Models,
+		ModelCaps: req.ModelCaps,
+		Enabled:   enabled,
 	}
 }
 

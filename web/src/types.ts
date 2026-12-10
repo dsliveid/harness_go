@@ -131,6 +131,23 @@ export interface ToolCall {
   deniedReason?: string
 }
 
+/**
+ * 对话附件（对话框粘贴的截图 / 选中的文件）。
+ *
+ * 只存元信息：字节在服务端内容寻址存储（GET /api/v1/attachments/{hash}），
+ * 上传一次即可多次引用，同一张图重复粘贴不会重复占空间。
+ */
+export interface Attachment {
+  /** 内容 sha256（64 位小写十六进制），服务端下载路径的唯一凭据 */
+  hash: string
+  /** 原始文件名（截断展示用；空值表示未提供） */
+  name?: string
+  /** 字节数 */
+  size?: number
+  /** MIME（image/* 才做缩略图预览） */
+  mime?: string
+}
+
 export interface Message {
   id: string
   sessionId: string
@@ -142,6 +159,13 @@ export interface Message {
   reasoning?: string
   toolCalls?: ToolCall[]
   toolCallId?: string
+  /**
+   * 附件元信息（用户消息专用）。
+   *
+   * 只存元信息不存字节：字节在服务端内容寻址存储里（GET /api/v1/attachments/{hash}），
+   * 同图多次发送不重复占空间。缺省 = 纯文本消息（旧数据）。
+   */
+  attachments?: Attachment[]
   createdAt: number
   streaming?: boolean
   tokens?: number

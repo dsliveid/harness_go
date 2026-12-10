@@ -818,6 +818,14 @@ export const API_PATHS = {
   /* 工具分发 P1 发布侧：可发布制品目录（?kind= & ?device_id=）与下载描述 */
   artifacts: '/api/v1/artifacts',
   artifactDownloadUrl: (id: string) => `/api/v1/artifacts/${id}/download`,
+  /**
+   * 对话附件上传（POST，body 为二进制本身）与下载（GET 二进制流）。
+   *
+   * 与 artifacts 的分界：制品是「已产出的快照二进制」（只读、服务端 CAS），
+   * 附件是「用户本轮上传的内容」（可写、按内容寻址去重）。
+   */
+  attachments: '/api/v1/attachments',
+  attachment: (hash: string) => `/api/v1/attachments/${hash}`,
   /** 会话导出（format=zip → application/zip 流） */
   sessionExport: (sid: string) => `/api/v1/sessions/${sid}/export`,
   /** 全量数据备份（owner 专用，application/zip 流） */
@@ -863,6 +871,11 @@ export interface ProviderDTO {
   api_key?: string;
   has_api_key: boolean;
   models: string[];
+  /**
+   * 模型 id → 能力列表（chat / vision / image / decision）。
+   * 服务端按缺省补齐为 ['chat']，因此旧数据该字段可能缺失。
+   */
+  model_caps?: Record<string, string[]>;
   enabled: boolean;
   created_at: number;
   updated_at: number;
@@ -874,6 +887,8 @@ export interface ProviderInput {
   /** 留空表示保留原密钥（更新时） */
   api_key?: string;
   models?: string[];
+  /** 模型 id → 能力列表；缺省键表示沿用服务端已有能力（服务端补齐为 ['chat']） */
+  model_caps?: Record<string, string[]>;
   enabled?: boolean;
 }
 

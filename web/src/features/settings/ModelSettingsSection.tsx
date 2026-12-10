@@ -12,8 +12,8 @@ import { cn } from '../../components/ui'
 
 const CAP_SLOTS: Array<{ key: CapSlot; label: string; hint: string }> = [
   { key: 'chat', label: 'chat', hint: '对话主模型（禁止 NULL）' },
-  { key: 'vision', label: 'vision', hint: '视觉理解' },
-  { key: 'image', label: 'image', hint: '图像生成（槽位仅登记，无调用方）' },
+  { key: 'vision', label: 'vision', hint: '图像识别（recognize_image）' },
+  { key: 'image', label: 'image', hint: '图像生成（generate_image）' },
   { key: 'decision', label: 'decision', hint: '决策判断' },
 ]
 
@@ -494,7 +494,7 @@ export function ModelSettingsSection() {
       {/* 能力模型槽位 */}
       <section>
         <div className="text-[14px] font-semibold text-ink mb-1">能力模型槽位</div>
-        <div className="text-[12px] text-inkfaint mb-3">能力模型允许「跟随全局」；对话槽位为会话主模型来源，禁止 NULL。当前仅有 chat 槽位真正参与模型路由；vision / image / decision 三个槽位只做登记，服务端无对应调用方（image 插件无生成/识别工具），设置后不会改变任何运行时行为。</div>
+        <div className="text-[12px] text-inkfaint mb-3">能力模型允许「跟随全局」。四个槽位各司其职：chat 为会话主模型来源（禁止 NULL）；vision 用于图像识别（recognize_image）；image 用于图像生成（generate_image）；decision 用于决策判断。所选厂商须已启用，且模型须存在于该厂商的模型列表中，否则保存后视为未设置。</div>
         <div className="flex flex-col gap-2">
           {CAP_SLOTS.map(({ key, label, hint }) => {
             const candidates = d.providers

@@ -30,6 +30,7 @@ import (
 	"harness-go/internal/api"
 	"harness-go/internal/apperr"
 	"harness-go/internal/approval"
+	"harness-go/internal/artifacts"
 	"harness-go/internal/auth"
 	"harness-go/internal/config"
 	"harness-go/internal/device"
@@ -525,11 +526,16 @@ func run() error {
 	}))
 	toolHost.SetLLM(&llmAdapter{resolver: modelResolver})
 	toolHost.SetEvents(&eventsAdapter{bus: bus})
-	// D：图像能力（generate_image / recognize_image）。仅在配置了图像端点时注入，
-	// 未配置则保持 nil —— 插件会返回「图像能力未启用」，绝不假装成功。
-	if imgProvider := buildImageProvider(logger); imgProvider != nil {
-		toolHost.SetImages(imgProvider)
-	}
+	// D：图像能力（generate_image / recognize_image）。
+	//
+	// 这里注入的是**运行时解析器**（每次调用动态读 providers 表 + 槽位设置），
+	// 而不是启动期固化的环境变量快照：用户在「设置 → 模型」里配好图像/视觉模型后
+	// 下一次工具调用即生效，不需要重启进程。
+	//
+	// 无条件注入：即使 env 兜底为 nil 也要注入 —— 解析器会据此返回诚实的
+	// 「图像能力未启用」错误（而不是像旧代码那样保持 nil 让插件报同一句话却毫无线索）。
+	toolHost.SetImages(service.NewImageProviderResolver(
+		mainStore, secretCipher, logger, buildImageProviderFromEnv(logger)))
 	// 记忆文件 → 检索索引：启动期全量同步一次。
 	//
 	// ⚠️ 这只是"兜底对齐"，不是唯一同步时机 —— 写后同步（record_memory 成功
@@ -597,6 +603,10 @@ func run() error {
 	// 复用 retrieval_docs / retrieval_vectors 与 FTS5 触发器，零新增迁移。
 	// embedding 未配置时向量通道自动停用（诚实降级：召回走关键词 + 衰减 + 重要性）。
 	memoryStore := memory.New(memory.Options{Repo: mainStore.Retrieval()})
+	// 对话附件存储（对话框粘贴截图/选择文件）：<dataDir>/attachments/<sha256 前两位>/<sha256>。
+	// 内容寻址 + 同盘 tmp → rename，重复粘贴同一张图只占一份空间。
+	// 初始化失败不阻断启动：端点会返回 503，文本对话完全不受影响。
+	attachmentSvc := service.NewAttachmentService(service.AttachmentServiceOptions{DataDir: dataDir})
 	runSvc := service.NewRunService(service.RunServiceOptions{
 		Main:       mainStore,
 		Sessions:   sessionStore,
@@ -628,6 +638,9 @@ func run() error {
 		},
 		// D-3：记忆召回（L0/L1 稳定前缀 + L2/L3 检索置尾）
 		Memory: memoryStore,
+		// 对话附件（对话框粘贴截图/选择文件）：数据目录固定为 <dataDir>/attachments。
+		// 创建 Run 时由 RunService 校验 hash 存在性并把附件清单注入模型输入。
+		Attachments: attachmentSvc,
 		// G：SOP 动态源（sop 插件唯一真源 <ws>/.harness/sop/*.md，全量注入）
 		SOPFunc: sopBodies,
 		// C-7：高风险审批是否仅限执行端设备确认（默认 false = 只审计不阻断）
@@ -704,6 +717,21 @@ func run() error {
 	toolHost.SetSnapshots(snapStore)
 	toolHost.SetTasks(taskMgr)
 	toolHost.SetBundles(bundleSvc)
+	// 会话视觉资产中台（2026-12）：browser_screenshot 等**中间产物**的落点。
+	//
+	// 为什么必须接线：不接的话 browser_screenshot 只能靠模型显式传 path，
+	// 于是截图又回到「散落进用户项目目录」的老问题。
+	//
+	// 存储根是 dataDir（不是工作区）：`<data>/sessions/<sid>/artifacts/`。
+	// 落在工作区内的后果是 Agent 自己的 glob/grep 会把它当项目文件扫出来。
+	artifactStore, artErr := artifacts.New(artifacts.Options{DataDir: dataDir, Log: logger})
+	if artErr != nil {
+		// 资产化失败不该阻止启动：browser_screenshot 会退回「必须显式 path」的诚实降级。
+		logger.Warn("会话视觉资产中台初始化失败（截图将要求显式 path）",
+			"event", "artifacts_init_failed", "err", artErr)
+	} else {
+		toolHost.SetArtifacts(artifactStore)
+	}
 	logger.Info("阶段 G 能力已接线", "snapshots", "global-cas", "long_task", "state-machine", "bundles", "zip")
 
 	maintenanceSvc := service.NewMaintenanceService(mainStore, sessionStore, runSvc, gate.PendingCount)
@@ -1085,14 +1113,17 @@ func run() error {
 		ArtifactCatalog: artifactCatalog,
 		// 制品二进制存储（<dataDir>/artifacts/.../pkg.zip）：下载端点从这里取真实字节流。
 		ArtifactStorage: artifactStorage,
-		Bundles:         bundleSvc,
-		Backups:         service.NewBackupService(service.BackupServiceOptions{DataDir: dataDir}),
-		Webhooks:        webhookSvc,
-		OpenAI:          openaiSvc,
-		Projects:        service.NewProjectService(mainStore),
-		Workspaces:      service.NewWorkspaceService(mainStore, deviceHub).WithSessionStore(sessionStore),
-		SOP:             sopSvc,
-		FSRoots:         fsRoots,
+		// 对话附件（上传/下载端点；<dataDir>/attachments/<xx>/<sha256>）。
+		// 与制品存储的分界：制品是「已产出的快照二进制」，附件是「用户本轮上传的内容」。
+		Attachments: attachmentSvc,
+		Bundles:     bundleSvc,
+		Backups:     service.NewBackupService(service.BackupServiceOptions{DataDir: dataDir}),
+		Webhooks:    webhookSvc,
+		OpenAI:      openaiSvc,
+		Projects:    service.NewProjectService(mainStore),
+		Workspaces:  service.NewWorkspaceService(mainStore, deviceHub).WithSessionStore(sessionStore),
+		SOP:         sopSvc,
+		FSRoots:     fsRoots,
 		// L1 客户端宿主目录列举：Hub 判在线、PathQuery 派发、能力协商拦住未升级客户端。
 		Hub:       deviceHub,
 		PathQuery: devicePathQuery,
@@ -1353,16 +1384,19 @@ func buildProvider(logger *slog.Logger) (llm.Provider, string) {
 	return fake, fake.Describe()
 }
 
-// buildImageProvider 按环境变量构造 OpenAI 兼容图像能力；未配置返回 nil。
+// buildImageProviderFromEnv 按环境变量构造 OpenAI 兼容图像能力；未配置返回 nil。
+//
+// 它现在只作为 service.ImageProviderResolver 的**兜底**：正常情况下图像能力由
+// providers 表 + 「设置 → 模型」槽位（agent.image_model / agent.vision_model）解析，
+// 改动即时生效；只有槽位未配置/厂商不可用时才落到这里的 env 快照。
 //
 //	HARNESS_IMAGE_BASE_URL   例：https://api.openai.com/v1（缺省回退 HARNESS_LLM_BASE_URL）
 //	HARNESS_IMAGE_API_KEY    缺省回退 HARNESS_LLM_API_KEY
 //	HARNESS_IMAGE_MODEL      生成模型，缺省 gpt-image-1
 //	HARNESS_IMAGE_VISION_MODEL 理解模型，缺省 gpt-4o-mini
 //
-// 未显式配置 HARNESS_IMAGE_BASE_URL 且 LLM 端点未配置时返回 nil：
-// image 插件的两个工具将诚实返回「图像能力未启用」，而不是伪造结果。
-func buildImageProvider(logger *slog.Logger) toolapi.ImageProvider {
+// 返回 nil 表示连兜底端点也没有：解析器会把「图像能力未启用」如实报给用户。
+func buildImageProviderFromEnv(logger *slog.Logger) toolapi.ImageProvider {
 	baseURL := strings.TrimSpace(os.Getenv("HARNESS_IMAGE_BASE_URL"))
 	apiKey := strings.TrimSpace(os.Getenv("HARNESS_IMAGE_API_KEY"))
 	if baseURL == "" {
@@ -1372,7 +1406,10 @@ func buildImageProvider(logger *slog.Logger) toolapi.ImageProvider {
 		}
 	}
 	if baseURL == "" {
-		logger.Info("未配置图像端点（HARNESS_IMAGE_BASE_URL），generate_image/recognize_image 将报「图像能力未启用」")
+		// ⚠️ 必须是 Warn 而不是 Info：本行打印在「日志级别已按上次设置恢复」之前，
+		// 默认级别是 warn —— 用 Info 会被静默吞掉，data/app.log 里搜「图像」零命中，
+		// 排查「recognize_image 永远报未启用」时毫无线索。
+		logger.Warn("未配置图像端点（HARNESS_IMAGE_BASE_URL），且「设置 → 模型」未指定图像/视觉模型；generate_image/recognize_image 将报「图像能力未启用」")
 		return nil
 	}
 	p, err := llm.NewOpenAIImages(llm.OpenAIImagesConfig{

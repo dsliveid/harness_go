@@ -8,6 +8,12 @@ import { useUI } from './uiStore'
 // 能力槽位（demo 命名沿用 types.ts：chat / vision / image / decision）
 export type CapSlot = 'chat' | 'vision' | 'image' | 'decision'
 
+/** 模型能力取值全集（服务端 model_caps 里的合法值，用于过滤脏数据） */
+const CAP_KEYS: CapSlot[] = ['chat', 'vision', 'image', 'decision']
+
+/** 单个模型的能力列表类型（与 types.ts 的 ModelInfo.capabilities 同名同构） */
+type ModelCaps = CapSlot[]
+
 export interface AppSettings {
   providers: Provider[]
   /** 默认对话厂商（桌面端「默认对话」徽标） */
@@ -22,8 +28,13 @@ export interface AppSettings {
 /** 已配置密钥时的输入框掩码占位（提交时若仍等于该值，表示「不修改密钥」） */
 export const PROVIDER_KEY_MASK = '••••••••'
 
-/** 服务端持久化的默认对话模型键（settings 白名单；值为 providerID/modelID 引用） */
-const DEFAULT_MODEL_KEY = 'agent.default_model'
+/** 服务端持久化的能力槽位键（settings 白名单；值为 providerID/modelID 引用） */
+const SLOT_KEYS: Record<CapSlot, string> = {
+  chat: 'agent.default_model',
+  vision: 'agent.vision_model',
+  image: 'agent.image_model',
+  decision: 'agent.decision_model',
+}
 
 const initialSettings: AppSettings = {
   // 厂商来自主库 providers 表（loadProviders 拉取），初始为空态绝不预置演示数据
@@ -33,6 +44,21 @@ const initialSettings: AppSettings = {
   disabledTools: [],
   proxyEnabled: false,
   proxyUrl: '',
+}
+
+/**
+ * 过滤服务端回传的能力数组：仅保留合法槽位名、去重（脏数据不至于污染 UI）。
+ *
+ * 语义对齐后端：键缺失（旧数据）补齐 ['chat']；显式空数组视为「用户取消了全部能力」，
+ * 必须原样保留 —— 否则又变成「取消勾选读回后自动复现」的非对称读写。
+ */
+function normalizeCaps(raw: readonly string[] | undefined): ModelCaps {
+  if (!raw) return ['chat']
+  const seen = new Set<CapSlot>()
+  for (const c of raw) if ((CAP_KEYS as string[]).includes(c)) seen.add(c as CapSlot)
+  // 回传了内容但全是非法值：保守回落 ['chat']，不放任脏数据把模型变成「无能力孤儿」
+  if (seen.size === 0 && raw.length > 0) return ['chat']
+  return CAP_KEYS.filter((c) => seen.has(c))
 }
 
 /** 服务端 ProviderDTO → UI Provider（密钥恒为掩码，明文永不出栈） */
@@ -46,7 +72,8 @@ function toUiProvider(d: ProviderDTO): Provider {
     models: (d.models ?? []).map((id) => ({
       id,
       contextLimit: DEFAULT_CONTEXT_LIMIT,
-      capabilities: ['chat'],
+      // 与后端语义一致：model_caps 缺省补齐 ['chat']，绝不硬编码覆盖用户已勾选的能力
+      capabilities: normalizeCaps(d.model_caps?.[id]),
       protocol: 'chat_completions',
     })),
   }
@@ -58,6 +85,8 @@ function toProviderInput(p: Provider): ProviderInput {
     name: p.name,
     base_url: p.baseUrl,
     models: p.models.map((m) => m.id),
+    // 能力必须回传：不做省略优化（否则用户取消某模型的 chat 时无法表达）
+    model_caps: Object.fromEntries(p.models.map((m) => [m.id, [...m.capabilities]])),
     enabled: p.enabled,
   }
   if (p.apiKeyMasked && p.apiKeyMasked !== PROVIDER_KEY_MASK) input.api_key = p.apiKeyMasked
@@ -65,12 +94,25 @@ function toProviderInput(p: Provider): ProviderInput {
 }
 
 /**
+ * 模型能力签名（id + 能力集合的有序串），用于判断「只改能力不改 id」是否算变更。
+ */
+function capsSignature(models: ModelInfo[]): string {
+  return models.map((m) => `${m.id}:${[...m.capabilities].sort().join('|')}`).join(',')
+}
+
+/**
  * 把「草稿里的厂商配置」同步到服务端。
  *
  * 差异提交：新增 → create、字段变化 → update、被删 → delete；
- * 未变化的厂商不发请求（避免无谓写入与密钥覆盖）。返回是否有变更。
+ * 未变化的厂商不发请求（避免无谓写入与密钥覆盖）。
+ *
+ * 返回 `{ ok, changed }`：`ok=false` 表示同步失败（已弹 error toast），
+ * 调用方据此决定是否提示成功；`changed` 表示是否真的发生写入。
  */
-async function syncProvidersToServer(prev: Provider[], next: Provider[]): Promise<boolean> {
+async function syncProvidersToServer(
+  prev: Provider[],
+  next: Provider[],
+): Promise<{ ok: boolean; changed: boolean }> {
   const prevMap = new Map(prev.map((p) => [p.id, p]))
   const nextIds = new Set(next.map((p) => p.id))
   let changed = false
@@ -87,7 +129,9 @@ async function syncProvidersToServer(prev: Provider[], next: Provider[]): Promis
         before.baseUrl === p.baseUrl &&
         before.enabled === p.enabled &&
         before.apiKeyMasked === p.apiKeyMasked &&
-        before.models.map((m) => m.id).join(',') === p.models.map((m) => m.id).join(',')
+        before.models.map((m) => m.id).join(',') === p.models.map((m) => m.id).join(',') &&
+        // 能力也是持久化数据：只改能力不改 id 时同样必须提交（否则勾选丢失）
+        capsSignature(before.models) === capsSignature(p.models)
       if (same) continue
       await api.updateProviderById(p.id, toProviderInput(p))
       changed = true
@@ -99,17 +143,42 @@ async function syncProvidersToServer(prev: Provider[], next: Provider[]): Promis
     }
   } catch {
     useUI.getState().toast('error', '同步厂商配置失败，请检查服务状态后重试')
-    return false
+    return { ok: false, changed }
   }
-  return changed
+  return { ok: true, changed }
 }
 
-/** 持久化默认对话模型（chat 槽位 → settings.agent.default_model；内存态刷新即丢，必须落库） */
-async function syncDefaultModelToServer(modelRef: string): Promise<void> {
+/**
+ * 提交草稿到服务端：能力槽位（四键一次 PATCH）+ 厂商差异提交。
+ * 任一失败即 `ok=false` —— 调用方不得提示成功，也不得清空草稿。
+ */
+async function commitDraftToServer(
+  prevProviders: Provider[],
+  draft: AppSettings,
+): Promise<{ ok: boolean; changed: boolean }> {
+  // 槽位与厂商两条链路互不影响：都执行完毕再汇总（避免一处失败导致另一处没尝试）
+  const [slotsOk, providersRes] = await Promise.all([
+    syncCapabilitySlots(draft.capabilityModels),
+    syncProvidersToServer(prevProviders, draft.providers),
+  ])
+  return { ok: slotsOk && providersRes.ok, changed: providersRes.changed }
+}
+
+/**
+ * 持久化四个能力槽位（chat / vision / image / decision）到 settings 白名单。
+ *
+ * 一次 PATCH 四个键，避免「只保存 chat，另三个槽位根本没落库」的旧缺陷。
+ * 返回是否成功：调用方必须 await 并据此决定是否提示成功（杜绝假成功）。
+ */
+async function syncCapabilitySlots(slots: Record<CapSlot, string>): Promise<boolean> {
+  const patch: Record<string, string> = {}
+  for (const cap of CAP_KEYS) patch[SLOT_KEYS[cap]] = slots?.[cap] ?? ''
   try {
-    await api.patchSettings({ [DEFAULT_MODEL_KEY]: modelRef })
+    await api.patchSettings(patch)
+    return true
   } catch {
-    useUI.getState().toast('error', '保存默认对话模型失败')
+    useUI.getState().toast('error', '保存能力模型槽位失败，请检查服务状态后重试')
+    return false
   }
 }
 
@@ -119,8 +188,8 @@ interface SettingsState {
   /** 编辑草稿：打开弹窗时从 settings 拷贝，保存时提交；null = 未在编辑 */
   draft: AppSettings | null
   beginEdit: () => void
-  /** commit=true 保存，false=取消丢弃 */
-  endEdit: (commit: boolean) => void
+  /** commit=true 保存（等待落库结果），false=取消丢弃。返回是否保存成功 */
+  endEdit: (commit: boolean) => Promise<boolean>
   /** 对草稿做函数式修改（面板统一入口） */
   patchDraft: (fn: (d: AppSettings) => AppSettings) => void
   /**
@@ -129,8 +198,9 @@ interface SettingsState {
    * 与 endEdit(true) 的差异：提交后立刻用最新设置重开草稿，弹窗保持打开，
    * 用户可继续改下一项；会等服务端同步完成再重开草稿，
    * 保证界面回到「已落库」的真值（厂商 id / 密钥掩码都以服务端为准）。
+   * 返回是否应用成功（失败时保留草稿，绝不提示成功）。
    */
-  applyDraft: () => Promise<void>
+  applyDraft: () => Promise<boolean>
   /**
    * 直接生效的内置工具启停（「高级 → 工具 → 系统内置」无「保存」按钮，改动立即落库；
    * 若当前正在编辑草稿，则同步草稿避免出现「改了但没保存」的错觉）
@@ -148,16 +218,19 @@ export const useSettings = create<SettingsState>((set, get) => ({
     if (get().draft) return
     set({ draft: structuredClone(get().settings) })
   },
-  endEdit: (commit) => {
+  endEdit: async (commit) => {
     const { draft, settings } = get()
-    if (!draft) return
-    set(commit ? { settings: draft, draft: null } : { draft: null })
-    if (!commit) return
-    // 默认对话模型落库（内存态刷新即丢）+ 厂商差异提交后再拉回服务端真值（密钥只回掩码）
-    void syncDefaultModelToServer(draft.capabilityModels?.chat ?? '')
-    void syncProvidersToServer(settings.providers, draft.providers).then((changed) => {
-      if (changed) void get().loadProviders()
-    })
+    if (!draft) return true
+    if (!commit) {
+      set({ draft: null })
+      return true
+    }
+    // 先等落库结果再决定是否提交/清空草稿：失败时保留用户输入，绝不谎报成功
+    const res = await commitDraftToServer(settings.providers, draft)
+    if (!res.ok) return false
+    set({ settings: draft, draft: null })
+    if (res.changed) await get().loadProviders()
+    return true
   },
 
   // 登录后拉取厂商列表：服务端为唯一真源（has_api_key 只回布尔，不回明文）
@@ -173,20 +246,27 @@ export const useSettings = create<SettingsState>((set, get) => ({
             : (list[0]?.id ?? ''),
         },
       }))
-      // 恢复持久化的默认对话模型（agent.default_model）：须命中启用厂商，否则视为未设置
+      // 恢复持久化的四个能力槽位：须命中启用厂商且模型在该厂商模型列表内，否则留空
       try {
         const items = await api.getSettings()
-        const ref = typeof items[DEFAULT_MODEL_KEY] === 'string' ? (items[DEFAULT_MODEL_KEY] as string) : ''
-        if (ref) {
+        const restored: Partial<Record<CapSlot, string>> = {}
+        for (const cap of CAP_KEYS) {
+          const raw = items[SLOT_KEYS[cap]]
+          const ref = typeof raw === 'string' ? raw : ''
+          if (!ref) continue
           const sep = ref.indexOf('/')
           const pid = sep > 0 ? ref.slice(0, sep) : ''
           const mid = sep > 0 ? ref.slice(sep + 1) : ''
           const p = list.find((x) => x.id === pid)
-          if (p?.enabled && p.models.some((m) => m.id === mid)) {
-            set((s) => ({
-              settings: { ...s.settings, capabilityModels: { ...s.settings.capabilityModels, chat: ref } },
-            }))
-          }
+          if (p?.enabled && p.models.some((m) => m.id === mid)) restored[cap] = ref
+        }
+        if (Object.keys(restored).length > 0) {
+          set((s) => ({
+            settings: {
+              ...s.settings,
+              capabilityModels: { ...s.settings.capabilityModels, ...restored },
+            },
+          }))
         }
       } catch {
         /* 设置读取失败不阻塞厂商加载 */
@@ -201,15 +281,14 @@ export const useSettings = create<SettingsState>((set, get) => ({
   // 「应用」：提交草稿 → 同步服务端 → 用最新真值重开草稿（弹窗不关）
   applyDraft: async () => {
     const { draft, settings } = get()
-    if (!draft) return
+    if (!draft) return true
+    // 先落库，成功后再生效：失败时不清空草稿，保留用户输入供重试
+    const res = await commitDraftToServer(settings.providers, draft)
+    if (!res.ok) return false
     set({ settings: draft })
-    // 默认对话模型落库 + 差异提交厂商，再拉回服务端真值后重开草稿
-    void syncDefaultModelToServer(draft.capabilityModels?.chat ?? '')
-    const changed = await syncProvidersToServer(settings.providers, draft.providers)
-    if (changed) {
-      await get().loadProviders()
-    }
+    if (res.changed) await get().loadProviders()
     set((s) => ({ draft: structuredClone(s.settings) }))
+    return true
   },
   setDisabledTools: (next) =>
     set((s) => ({

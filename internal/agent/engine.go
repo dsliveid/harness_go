@@ -256,6 +256,13 @@ type RunRequest struct {
 	// 🚨 为什么必须显式传递：派发器在未指定设备时会退化为「全部在线设备按 ID 排序取首个」，
 	// 导致会话绑手机 A、工具却在桌面端 B 上执行（错误执行，非功能缺失）。
 	ExecutionDeviceID string
+	// UserParts 本轮 user 消息的多模态片段（图片字节 + MIME）。
+	//
+	// 为什么由 service 层预制而不是引擎自己读附件：附件存储的路径白名单与目录布局
+	// 是 service 的私有不变量（引擎不持有 AttachmentService，也不该持有）。
+	// 引擎只需把这份「已裁决好」的片段原样透传给 Builder。
+	// 为空 = 纯文本轮次，行为与改造前逐字节一致。
+	UserParts []llm.ContentPart
 }
 
 // ToolPolicy 工具能力策略（工作空间能力天花板的三态表达）。
@@ -580,6 +587,10 @@ func (e *Engine) loop(ctx context.Context, sdb SessionDB, req RunRequest, usage 
 			MemoryTail:     req.MemoryTail,
 			DynamicTail:    dynamicTail,
 			UserInput:      userInput,
+			// 多模态片段只在**首轮（step 0）**注入：后续工具回灌续轮不再重复发送图片字节，
+			// 避免同一张图在每个 tool-loop 轮被重新计费（视觉 token 昂贵）。
+			// 首轮的图片内容已沉淀在历史 assistant 消息里，续轮不看原始字节也够用。
+			UserParts: partsForStep(req.UserParts, step),
 		})
 
 		// D-4 预算闸门：降级后仍超预算 → 明确失败该 Run（严禁静默截断）。
@@ -1787,6 +1798,19 @@ func formatElapsed(d time.Duration) string {
 		return fmt.Sprintf("%d分", m)
 	}
 	return fmt.Sprintf("%d分%d秒", m, s)
+}
+
+// partsForStep 按步号裁决本轮要注入的多模态片段：仅第 0 步给全部，其后置空。
+//
+// 为什么要按步裁剪而不是「只在首轮构造一次」：loop 每步都重新调用 Builder 组装完整
+// 请求（res 是新建的），片段必须每步重新决定；而图片字节一旦每步都发，一张截图会在
+// 多轮 tool-loop 里被重复计费（视觉 token 远贵于文本）。首轮看过图后，模型已把观察
+// 写进 assistant 消息，续轮不必再带原始字节。
+func partsForStep(parts []llm.ContentPart, step int) []llm.ContentPart {
+	if step == 0 {
+		return parts
+	}
+	return nil
 }
 
 // degradeDetails 提取降级动作明细（事件 payload 用）。

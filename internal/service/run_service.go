@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"harness-go/internal/apperr"
 	"harness-go/internal/approval"
 	"harness-go/internal/events"
+	"harness-go/internal/llm"
 	"harness-go/internal/model"
 	"harness-go/internal/prompt"
 	"harness-go/internal/sop"
@@ -71,6 +74,13 @@ type RunServiceOptions struct {
 	// Memory 记忆四层召回源（D-3）：每 Run 召回一次 L0/L1 常驻块与 L2/L3 检索块。
 	// 为 nil 时不注入记忆（行为与 D-3 之前一致）。召回失败降级为空块，不阻断对话。
 	Memory MemorySource
+	// Attachments 对话附件存储（对话框粘贴截图/选文件）。
+	//
+	// 为什么 RunService 要持有它：创建 Run 时必须做**两件不可分割**的事——
+	//   ① 校验「前端声称的 hash 确实已上传」（fail-closed，绝不把死链写进消息）；
+	//   ② 把附件清单拼进本轮 UserInput（否则模型不知道用户发了图）。
+	// 为 nil 时退化为「忽略附件」（旧部署/单测），文本对话行为完全不变。
+	Attachments *AttachmentService
 	// Gate 审批闸门（B-3）：引擎登记的待决项由本服务经 DecideApproval 提交，
 	// 不注入时审批端点返回 unavailable（不静默成功）。
 	Gate *approval.Gate
@@ -116,12 +126,14 @@ type RunService struct {
 	tools     []prompt.ToolRef
 	toolRefs  func() []prompt.ToolRef
 	// toolView 按会话投影工具视图；nil 表示不投影（ToolRefs 原样注入）。
-	toolView  *ToolView
-	gate      *approval.Gate
+	toolView *ToolView
+	gate     *approval.Gate
 	// toolSelector 动态工具检索（D-2）；nil 表示不做动态检索。
 	toolSelector ToolSelector
 	// memory 记忆四层召回源（D-3）；nil 表示不注入记忆。
 	memory MemorySource
+	// attachments 对话附件存储；nil 表示忽略附件（旧部署/单测，文本对话零回归）。
+	attachments *AttachmentService
 	// strictApproval 跨端审批仲裁是否强制「执行端设备确认」（C-7）。
 	strictApproval bool
 	// catalog 工具风险目录（能力天花板过滤用）；nil 时 filterTools 保留全部工具。
@@ -183,6 +195,7 @@ func NewRunService(opts RunServiceOptions) *RunService {
 		gate:           opts.Gate,
 		toolSelector:   opts.ToolSelector,
 		memory:         opts.Memory,
+		attachments:    opts.Attachments,
 		strictApproval: opts.StrictApprovalDevice,
 		catalog:        opts.Catalog,
 		hub:            opts.Hub,
@@ -503,6 +516,188 @@ func (s *RunService) recallMemory(ctx context.Context, userInput string) (core, 
 	return core, tail
 }
 
+// validateAttachments 校验并归一化本轮附件清单。
+//
+// 三件事：
+//  1. 去重（同一张图被重复粘贴/一次上传两次回调）——按 hash 去重，保留首个；
+//  2. hash 归一化 + 白名单校验（防路径穿越与脏串）；
+//  3. 存在性校验（fail-closed：不存在直接 400，不把死链写进消息）。
+//
+// 附件子系统未接线（s.attachments == nil）时**不清空**而是原样返回：
+// 旧部署没有附件存储，前端也不可能上传成功，此时走原路径即可；
+// 若强行报错反而会让「装配不全的单测」全部失败。
+func (s *RunService) validateAttachments(atts []model.MessageAttachment) ([]model.MessageAttachment, error) {
+	if len(atts) == 0 {
+		return nil, nil
+	}
+	if s.attachments == nil {
+		return atts, nil
+	}
+	seen := make(map[string]struct{}, len(atts))
+	out := make([]model.MessageAttachment, 0, len(atts))
+	hashes := make([]string, 0, len(atts))
+	for _, a := range atts {
+		hash, err := NormalizeAttachmentHash(a.Hash)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
+		a.Hash = hash
+		out = append(out, a)
+		hashes = append(hashes, hash)
+	}
+	if missing, err := s.attachments.Satisfy(hashes); err != nil {
+		if missing != "" {
+			return nil, apperr.New(apperr.CodeInvalidArgument,
+				"附件未上传或已过期：%s", missing)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// buildAttachmentParts 把本轮附件转成可直接下发给模型的多模态片段。
+//
+// 不符合条件时返回 nil（纯文本轮次，行为与改造前一致）：
+//   - 无附件 / 附件子系统未接线；
+//   - 主对话模型不具备 vision 能力（此时发 image_url 会被上游直接拒绝整轮请求，
+//     比「不发」危险得多 —— 这正是必须按能力裁决而不能无条件发送的原因）；
+//   - 单个附件超限或读取失败（跳过该张，不阻断其余图片）。
+//
+// 上限口径：单张 ≤ 8MB 原始字节、单轮 ≤ 4 张。为什么是这两个数：
+// 主流视觉模型的图像 encoder 对超大图会自行缩放，但**请求体本身**仍会被网关按
+// base64 后的体积限流（8MB 原始 → 约 11MB base64），4 张足以覆盖「截图 + 对比图」
+// 的正常粘贴场景，再多就该引导用户分轮发送。
+func (s *RunService) buildAttachmentParts(atts []model.MessageAttachment, modelRef string) []llm.ContentPart {
+	if len(atts) == 0 || s.attachments == nil {
+		return nil
+	}
+	// 能力未知（providers 表不可读）时按「不支持 vision」处理（fail-closed）：
+	// 宁可退化成文本引导让模型调工具，也绝不发一个会被上游拒绝整轮请求的 image_url。
+	if !s.modelSupportsVision(modelRef) {
+		return nil
+	}
+	const (
+		maxBytesPerPart = 8 << 20
+		maxPartsPerTurn = 4
+	)
+	parts := make([]llm.ContentPart, 0, maxPartsPerTurn)
+	for _, a := range atts {
+		if len(parts) >= maxPartsPerTurn {
+			slog.DebugContext(context.Background(),
+				"本轮附件超出单轮上限，剩余图片不再注入多模态通道（仍出现在文本清单里）",
+				"limit", maxPartsPerTurn, "total", len(atts))
+			break
+		}
+		hash, err := NormalizeAttachmentHash(a.Hash)
+		if err != nil {
+			continue
+		}
+		data, mime, rErr := s.attachments.ReadRaw(hash)
+		if rErr != nil {
+			// 读取失败不阻断：该图退化为文本清单里的「文件名 + hash」，模型仍知道它存在。
+			slog.WarnContext(context.Background(), "附件字节读取失败，本轮跳过该图片的多模态注入",
+				"hash", hash, "error", rErr)
+			continue
+		}
+		if len(data) == 0 {
+			continue
+		}
+		if int64(len(data)) > maxBytesPerPart {
+			slog.WarnContext(context.Background(), "附件超过多模态单张上限，本轮跳过该图片",
+				"hash", hash, "bytes", len(data), "limit", maxBytesPerPart)
+			continue
+		}
+		// 非图片 MIME 不进 image parts：把 PDF/zip 当图片发会被上游判为非法图片。
+		if !strings.HasPrefix(mime, "image/") {
+			continue
+		}
+		parts = append(parts, llm.ContentPart{
+			Type:  llm.ContentPartImage,
+			Image: data,
+			MIME:  mime,
+		})
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts
+}
+
+// modelSupportsVision 判定本轮主对话模型是否具备视觉能力（读 providers.model_caps）。
+//
+// 为什么必须按真实能力裁决：OpenAI 兼容类上游收到「不支持图像」的模型 + image_url
+// 会**整轮 400 失败**（不是忽略该片段）。因此「无条件发送」等于给非视觉模型埋雷。
+// 判据来源与「设置 → 模型」界面同源（providers.model_caps_json），保证用户勾选什么
+// 就信什么，不引入第二份能力清单。
+//
+// modelRef 形态为 `providerID/modelID`（会话模型引用），因此先按首个 "/" 切分；
+// 找不到厂商或能力字段缺失一律返回 false（fail-closed）。
+func (s *RunService) modelSupportsVision(modelRef string) bool {
+	ref := strings.TrimSpace(modelRef)
+	if ref == "" || s.main == nil {
+		return false
+	}
+	// providerID 本身不含 "/"（UUID 形态），modelID 常含 "/"（如 deepseek/deepseek-v4.1），
+	// 因此必须切**第一个**分隔符，不能 LastIndex。
+	pid, mid, ok := strings.Cut(ref, "/")
+	if !ok || strings.TrimSpace(pid) == "" || strings.TrimSpace(mid) == "" {
+		return false
+	}
+	p, err := s.main.Providers().Get(context.Background(), pid)
+	if err != nil || p == nil {
+		return false
+	}
+	for _, c := range p.ModelCaps[strings.TrimSpace(mid)] {
+		if strings.EqualFold(strings.TrimSpace(c), "vision") {
+			return true
+		}
+	}
+	return false
+}
+
+// attachmentPromptPrefix 把附件清单渲染成注入模型输入的前缀段。
+//
+// 为什么拼进 UserInput 而不是单独一条 system/user 消息：
+// Builder 只把「本轮 UserInput」置尾拼进最后一条 user 消息，额外插一条历史消息
+// 会打乱轮次边界（压缩与 sinking 都按 user 消息切轮），且会让前缀缓存每轮变化。
+//
+// 🚨 路径口径铁律（本次修的核心缺陷）：注入的必须是**工作区内可执行的相对路径**。
+// 改造前注入的是服务端 data 目录绝对路径（data/attachments/xx/<sha>），而
+// read_file / recognize_image 只接受工作区相对路径，且这些工具多数在**端侧设备**
+// 上执行 —— 那条绝对路径在端侧根本不存在。实测后果：模型拿到不可执行的路径后
+// 只能 glob 猜文件，最终答「本会话没有 recognize_image 可用」并放弃。
+// 因此这里先把字节物化到 <workspace>/.harness/tmp/attachments/，再注入相对路径。
+func (s *RunService) attachmentPromptPrefix(ctx context.Context, atts []model.MessageAttachment, workspaceDir string) string {
+	if len(atts) == 0 {
+		return ""
+	}
+	var pathFor func(string) string
+	if s.attachments != nil {
+		// 物化失败（工作区不可写、磁盘满）只是降级为「只有文件名与 hash」，
+		// 绝不阻断正文送达 —— 附件是增强项，不是正确性前提。
+		pathFor = func(hash string) string {
+			rel, err := s.attachments.MaterializeForPrompt(hash, workspaceDir)
+			if err != nil {
+				slog.WarnContext(ctx, "附件物化到工作区失败，本轮降级为仅注入文件名",
+					"hash", hash, "workspace", workspaceDir, "error", err)
+				return ""
+			}
+			return rel
+		}
+	}
+	lines := model.FormatAttachmentLines(atts, pathFor)
+	if lines == "" {
+		return ""
+	}
+	return "【本轮用户附带以下附件】\n" + lines +
+		"\n（附件已保存在工作区，路径为**工作区相对路径**，可直接用 read_file / " +
+		"recognize_image(path=\"<上面的路径>\") 读取；不要拼接其它前缀）\n\n"
+}
+
 // CreateRun 写入用户消息 + 创建 Run(pending) + 异步执行。
 //
 // 返回后 Run 可能仍在 pending/running —— 调用方拿 run_id 去订阅 SSE。
@@ -518,14 +713,53 @@ func (s *RunService) CreateRun(ctx context.Context, sessionID, userInput, modelR
 // 只做传递不做校验：设备合法性由 WS 网关/执行面路由保证，这里校验会引入
 // 「服务端 Run 被设备表状态卡住」的隐性耦合。
 func (s *RunService) CreateRunAs(ctx context.Context, sessionID, userInput, modelRef, deviceID string) (*model.Run, error) {
-	return s.CreateRunWithSystem(ctx, sessionID, userInput, modelRef, deviceID, "")
+	return s.CreateRunAsWithAttachments(ctx, sessionID, userInput, modelRef, deviceID, nil)
+}
+
+// CreateRunAsWithAttachments 同 CreateRunAs，但携带本轮附件（对话框粘贴的截图/文件）。
+//
+// 附件处理铁律（两条，缺一即是假功能）：
+//  1. **校验后再落库**：每个 hash 都必须在附件存储里真实存在，否则 400 拒绝整轮。
+//     若把未上传的 hash 写进消息，历史回放就是死链、bundle 打包会静默漏件。
+//  2. **必须让模型知道附件存在**：纯文本通道传不了图片字节，因此把附件清单
+//     （文件名/类型/体积/服务端绝对路径）拼进本轮 UserInput，模型才能用
+//     read_file / recognize_image 主动读取。不注入就等于「用户发了图，模型不知情」。
+//
+// 落库形态：messages.attachments_json 存元信息数组（model.MessageAttachment），
+// 正文 Content 保持**用户原文**不被污染 —— 前端正文与附件是两套渲染。
+func (s *RunService) CreateRunAsWithAttachments(
+	ctx context.Context, sessionID, userInput, modelRef, deviceID string, atts []model.MessageAttachment,
+) (*model.Run, error) {
+	return s.createRun(ctx, sessionID, userInput, modelRef, deviceID, "", atts)
 }
 
 // CreateRunWithSystem 同 CreateRunAs，但允许覆盖本轮 SystemBase（P1 OpenAI 兼容端点：
 // 客户端 system 消息优先）。空串 = 服务默认系统提示（行为不变）。
 func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInput, modelRef, deviceID, systemBase string) (*model.Run, error) {
+	return s.createRun(ctx, sessionID, userInput, modelRef, deviceID, systemBase, nil)
+}
+
+// createRun Run 创建的**唯一实现**（对外各变体全部转调此处）。
+//
+// 参数 atts 为本轮附件元信息（可为空）：非空时会先做存在性校验，
+// 再把附件清单注入模型输入，并写入 messages.attachments_json。
+func (s *RunService) createRun(
+	ctx context.Context, sessionID, userInput, modelRef, deviceID, systemBase string, atts []model.MessageAttachment,
+) (*model.Run, error) {
+	// 附件先校验再放行（在任何落库/建库之前）：失败时整轮零副作用，
+	// 绝不留下「消息已存、Run 未建」的半截状态。
+	atts, err := s.validateAttachments(atts)
+	if err != nil {
+		return nil, err
+	}
 	if userInput == "" {
-		return nil, invalidArg("用户输入不能为空")
+		// 只有附件也能发送：`userInput` 空但有附件时给一句占位正文，
+		// 否则「粘贴截图直接回车」会被判成空输入拒掉（用户视角就是粘贴没反应）。
+		if len(atts) > 0 {
+			userInput = "（请查看以下附件）"
+		} else {
+			return nil, invalidArg("用户输入不能为空")
+		}
 	}
 
 	// 校验会话存在（只读主库）
@@ -579,6 +813,17 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 		Role:      model.RoleUser,
 		Content:   userInput,
 		CreatedAt: store.NowMillis(),
+	}
+	// 附件元信息落库（正文保持用户原文，附件单独一列）：
+	// 前端据该列渲染缩略图/文件芯片，bundle 打包据其中的 hash 收集字节。
+	if len(atts) > 0 {
+		if raw, mErr := json.Marshal(atts); mErr == nil {
+			userMsg.AttachmentsJSON = raw
+		} else {
+			// 序列化失败不阻断发送（附件是增强项，正文仍要送达），但必须留痕。
+			slog.WarnContext(ctx, "附件元信息序列化失败，本轮按无附件落库",
+				"session", sessionID, "count", len(atts), "error", mErr)
+		}
 	}
 	if err := sdb.Messages().Append(ctx, userMsg); err != nil {
 		return nil, err
@@ -644,6 +889,21 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 	// 召回失败降级为空块（记忆是优化项，绝不阻断对话 —— 与工具检索同口径）。
 	memCore, memTail := s.recallMemory(ctx, userInput)
 
+	// ④' 附件注入本轮模型输入（正文保持原文，附件清单走前缀）。
+	// 必须在 RunRequest 组装前拼接：引擎只消费 UserInput，不理解附件概念。
+	//
+	// 工作区目录取 sess.ProjectDir：物化路径必须是**会话归属工作区**下的相对路径，
+	// 否则端侧工具读不到；未绑定项目的会话不物化（pathFor 返回空串 → 只注入文件名）。
+	engineInput := s.attachmentPromptPrefix(ctx, atts, sess.ProjectDir) + userInput
+
+	// ④'' 多模态片段（图片真正进模型上下文的唯一通道）。
+	//
+	// 为什么与文本前缀并存而不是二选一：文本前缀走的是「让模型自己调工具读」的
+	// 降级路径，要求视觉模型槽位已配置；image parts 走的是「模型原生看图」的主路径，
+	// 要求主对话模型具备 vision 能力。两者覆盖面互补，任一失效都不至于让用户
+	// 发出去的图彻底失联。字节获取失败/超限一律跳过（降级为纯文本），不阻断 Run。
+	userParts := s.buildAttachmentParts(atts, modelRef)
+
 	// ⑤ 异步执行：脱离 HTTP 请求 ctx（否则请求一结束 Run 就被取消）
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	// 执行面归属（D7）提前解析：既用于注册反向索引（R3），也用于装配 RunRequest。
@@ -680,7 +940,7 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 	req := agent.RunRequest{
 		RunID:      run.ID,
 		SessionID:  sessionID,
-		UserInput:  userInput,
+		UserInput:  engineInput,
 		ModelRef:   modelRef,
 		AccessMode: approval.AccessMode(normalizeAccessMode(sess.AccessMode)),
 		SystemBase: system,
@@ -690,11 +950,11 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 		// 改造前这里硬编码空串，导致 prompt 里「## 项目约束」的渲染逻辑
 		// 永远不执行（死分支）。记忆有两条互补通道，这里是"始终该知道的背景"，
 		// 与 memory.Store 的"按相关性召回的命中"是不同用途，不能互相替代。
-		ProjectSummary:  sop.LoadProjectSummary(sess.ProjectDir),
+		ProjectSummary: sop.LoadProjectSummary(sess.ProjectDir),
 		// 🔴 工具视图唯一入口（需求 2）：注入列表必须按**会话归属设备**投影，
 		// 而不是无条件取全局注册表（旧的 s.currentTools() 会在这个桌面端空间里
 		// 显示服务端 registry 的全部工具）。失败返回 nil → 零工具（fail-closed）。
-		Tools:           s.filterTools(s.currentToolsFor(ctx, sess), toolPolicy),
+		Tools: s.filterTools(s.currentToolsFor(ctx, sess), toolPolicy),
 		// 动态检索同样以「本会话可见集」为索引，防止把不可见的 deferred 工具提上来。
 		ActiveTools:     s.selectToolsFor(ctx, userInput, sess),
 		MemoryCore:      memCore,
@@ -706,6 +966,9 @@ func (s *RunService) CreateRunWithSystem(ctx context.Context, sessionID, userInp
 		// 执行面归属（D7）：工具必须在**会话绑定的设备**上执行，绝不落到服务端本地。
 		// 空串 = 服务端内置空间（ws-server），允许本地执行。
 		ExecutionDeviceID: execDeviceID,
+		// 本轮 user 消息的多模态片段（图片字节 + MIME）：由 service 层按模型 vision
+		// 能力裁决后预制，引擎只透传。为 nil 时纯文本行为与改造前完全一致。
+		UserParts: userParts,
 	}
 	// 运行中引导通道（§4.2）：随 Run 注册/注销，Guidance 端点推送、引擎轮次边界消费。
 	// 注册时**绑定 owner 会话**，供 Guidance 入口做归属比对（跨会话引导必须 409）。

@@ -346,6 +346,12 @@ func invokeScreenshot(ctx context.Context, h toolapi.Host, call *toolapi.Call) (
 	if args.FullPage {
 		mode = "整页"
 	}
+
+	// ① 显式 path（逃生口）：用户/模型明确要求把图存到工作区。
+	//
+	// 语义未变：越界一律拒绝，落盘走 Workspace（设备空间下经能力代理写到用户机器）。
+	// 保留这个分支的理由：有些场景截图**就是**产物（写文档、做验收留痕、提 PR 附证据），
+	// 那种图该进仓库，而不是躺在可淘汰的缓存里。是否进仓库是用户的决定，不该由默认值替他做主。
 	if rel != "" {
 		ws := hostOf(h).Workspace()
 		if ws == nil {
@@ -359,9 +365,50 @@ func invokeScreenshot(ctx context.Context, h toolapi.Host, call *toolapi.Call) (
 		}
 		return pluginkit.TextResult("已保存%s截图（PNG，%d 字节）到 %s\n[来源 %s]", mode, len(png), rel, pageURL), nil
 	}
+
+	// ② 未传 path（新默认）：走会话视觉资产中台，**绝不**写进用户项目目录。
+	//
+	// 为什么这是默认行为（2026-12 改造）：
+	//   - 截图是 Agent「自己看一眼」的中间产物，不是用户要交付的代码；
+	//   - 落到工作区会污染仓库，且 `shots` 不在检索剪枝表里 → Agent 自己的
+	//     glob/grep 会把历次截图全召回，白吃 token；
+	//   - 缓存有滚动配额（默认 20 张），不会无限增长。
+	//
+	// 返回给模型的是**路径文本**而不是 base64：base64 进上下文等于把整张图
+	// 塞进每一轮请求，是随轮次线性累加的复发性成本。
+	if store := hostOf(h).Artifacts(); store != nil {
+		sessionID := toolapi.CallInfoFrom(ctx).SessionID
+		art, artErr := store.StoreScreenshot(ctxTimeout, sessionID, png, "browser")
+		if artErr != nil {
+			return pluginkit.ErrorResult("browser_screenshot: 资产存储失败（可改用 path 落盘）: %v", artErr), nil
+		}
+		thumb := art.ThumbnailPath
+		if strings.TrimSpace(thumb) == "" {
+			thumb = "（缩略图未生成）"
+		}
+		return pluginkit.TextResult(
+			"### 浏览器截图已捕获\n"+
+				"- 资产快照路径: `%s`\n"+
+				"- 缩略图路径: `%s`\n"+
+				"- 内容指纹(CAS): `%s`\n"+
+				"- 图像体积: ~%d KB\n\n"+
+				"该截图是会话临时资产（每会话滚动保留最近若干张），不在你的项目目录内。\n"+
+				"> 需要排查复杂 CSS 排版或渲染瑕疵时，可调用 `recognize_image(path=\"%s\")` 复核；\n"+
+				"> 若这张图**就是**要交付的产物，请显式传 `path` 重新截图，它才会落到工作区。\n"+
+				"[来源 %s]",
+			art.OriginalPath, thumb, art.Hash, art.ByteSize/1024, art.OriginalPath, pageURL,
+		), nil
+	}
+
+	// ③ 资产中台未接线（老部署）：退回 base64，并**明确提示**这是降级路径。
+	//
+	// 绝不静默写工作区：那正是本次改造要消灭的行为。
 	if len(b64) > maxBase64Len {
-		return pluginkit.TextResult("%s截图（PNG，%d 字节）base64 过长已省略；请传 path 落盘。\nbase64 前缀: %s",
+		return pluginkit.TextResult(
+			"%s截图（PNG，%d 字节）base64 过长已省略；请传 path 落盘（本部署未启用资产中台）。\nbase64 前缀: %s",
 			mode, len(png), b64[:maxBase64Len]), nil
 	}
-	return pluginkit.TextResult("%s截图（PNG，%d 字节）base64:\n%s\n[来源 %s]", mode, len(png), b64, pageURL), nil
+	return pluginkit.TextResult(
+		"%s截图（PNG，%d 字节）base64:\n%s\n[来源 %s]\n（提示：本部署未启用资产中台，显式传 path 可落盘到工作区）",
+		mode, len(png), b64, pageURL), nil
 }

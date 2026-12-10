@@ -64,6 +64,10 @@ type Deps struct {
 	// nil 时 /artifacts/{id}/download 返回 unavailable（不回落占位 URL ——
 	// 宁可明说不支持，也不给客户端一个注定 404 的地址）。
 	ArtifactStorage *service.ArtifactStorage
+	// Attachments 对话附件存储（对话框粘贴截图 / 选择文件；<dataDir>/attachments/<xx>/<sha256>）。
+	// nil 或初始化失败时 /api/v1/attachments 端点返回 503 unavailable ——
+	// 附件是可选项，绝不能因为它没装配而影响文本对话主流程。
+	Attachments *service.AttachmentService
 	// Bundles 会话导出包（R2 会话导出；nil 时相关端点返回 unavailable）
 	Bundles *service.BundleService
 	// Backups 全量备份 / 恢复（R2；nil 时相关端点返回 unavailable）
@@ -431,6 +435,12 @@ type createRunReq struct {
 	// DeviceID 执行端设备（阶段 C-6，可选）：非空表示该 Run 以该设备为会话租约持有者，
 	// 抢占旧端 epoch+1 并推送 lease.revoked；缺省/空串 = 服务端本地执行面。
 	DeviceID string `json:"device_id,omitempty"`
+	// Attachments 本轮附件（对话框粘贴的截图/文件）。
+	//
+	// 前端**必须先调 POST /api/v1/attachments 拿到 hash**，再把它放进这里；
+	// 服务端会做存在性校验（fail-closed 400），绝不把死链写进消息记录。
+	// 缺省/空数组 = 纯文本消息，行为与本字段引入前完全一致。
+	Attachments []model.MessageAttachment `json:"attachments,omitempty"`
 }
 
 func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
@@ -439,7 +449,8 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	run, err := h.d.Runs.CreateRunAs(r.Context(), r.PathValue("sid"), req.Input, req.ModelRef, req.DeviceID)
+	run, err := h.d.Runs.CreateRunAsWithAttachments(
+		r.Context(), r.PathValue("sid"), req.Input, req.ModelRef, req.DeviceID, req.Attachments)
 	if err != nil {
 		writeError(w, r, err)
 		return

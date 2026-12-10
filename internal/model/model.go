@@ -5,7 +5,11 @@
 // store 与 agent 都只依赖 model，依赖方向保持干净。
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
 
 // RunStatus Run 状态机取值（docs/架构设计文档.md §7.2）。
 type RunStatus string
@@ -182,6 +186,86 @@ type Message struct {
 	ToolStatus ToolEventStatus `json:"tool_status,omitempty"`
 }
 
+// MessageAttachment 消息附件（落 messages.attachments_json，结构为 JSON 数组）。
+//
+// 为什么只存元信息而不存字节：字节在内容寻址的附件存储里（data/attachments/<xx>/<sha256>），
+// 会话库只记「引用了哪份内容」—— 同图多次发送不重复占空间，与 bundle 打包时的
+// 引用收集口径（bundle_service 只取 hash）天然对齐。
+//
+// 字段名与 bundle_service 已解析的 `{hash}` 保持一致（后者只认 hash），
+// 其余字段为展示/下载所需（前端回显文件名、大小、可否内联预览）。
+type MessageAttachment struct {
+	Hash string `json:"hash"`
+	Name string `json:"name,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	Mime string `json:"mime,omitempty"`
+}
+
+// FormatAttachmentLines 把附件清单渲染成注入给模型的文本段（每行一个附件）。
+//
+// pathFor 由装配层提供（服务层/引擎各持一份同源实现），把 hash 映射成**服务端绝对路径**；
+// 返回空串表示拿不到路径（附件子系统未接线），此时该行降级为只有文件名与 hash。
+//
+// 为什么必须显式告知模型附件存在：主流 provider 的纯文本通道无法直接接收图片字节，
+// 而本项目的工具链（read_file / recognize_image）能按路径读取本地文件。
+// 不注入这段，模型完全不知道用户粘贴了东西 —— 表现为「用户发了截图，模型答非所问」。
+//
+// 格式（稳定、便于模型解析）：
+//
+//	[附件 1] 截图.png（image/png，120KB）路径：/data/attachments/ab/<sha256>
+//
+// 无附件时返回空串，调用方据此不加任何前后缀（避免空白污染前缀缓存）。
+func FormatAttachmentLines(atts []MessageAttachment, pathFor func(hash string) string) string {
+	if len(atts) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, a := range atts {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		name := a.Name
+		if name == "" {
+			name = a.Hash
+		}
+		meta := a.Mime
+		if a.Size > 0 {
+			if meta != "" {
+				meta = fmt.Sprintf("%s，%s", meta, HumanSize(a.Size))
+			} else {
+				meta = HumanSize(a.Size)
+			}
+		}
+		if meta != "" {
+			fmt.Fprintf(&b, "[附件 %d] %s（%s）", i+1, name, meta)
+		} else {
+			fmt.Fprintf(&b, "[附件 %d] %s", i+1, name)
+		}
+		path := ""
+		if pathFor != nil {
+			path = pathFor(a.Hash)
+		}
+		if path != "" {
+			fmt.Fprintf(&b, "路径：%s", path)
+		} else {
+			fmt.Fprintf(&b, "hash：%s", a.Hash)
+		}
+	}
+	return b.String()
+}
+
+// HumanSize 人类可读体积（与前端 fmtSize 同口径，便于用户与模型对话时对齐）。
+func HumanSize(n int64) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1fMB", float64(n)/1024/1024)
+	case n >= 1024:
+		return fmt.Sprintf("%.0fKB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
+}
+
 // Compaction 一次上下文压缩记录（会话库 session_compactions）。
 //
 // 语义：把 [StartSeq, EndSeq] 区间内的消息替换为 SummaryMarkdown，
@@ -250,16 +334,19 @@ type Token struct {
 
 // Provider 模型厂商配置（主库）。APIKey 只作入参/出参（出参脱敏），落库仅存 api_key_enc 密文。
 type Provider struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	BaseURL   string   `json:"base_url"`
-	APIKey    string   `json:"api_key,omitempty"`
-	Models    []string `json:"models"`
-	Enabled   bool     `json:"enabled"`
-	CreatedAt int64    `json:"created_at"`
-	UpdatedAt int64    `json:"updated_at"`
-	APIKeyEnc []byte   `json:"-"`
-	HasAPIKey bool     `json:"has_api_key"`
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	BaseURL string   `json:"base_url"`
+	APIKey  string   `json:"api_key,omitempty"`
+	Models  []string `json:"models"`
+	// ModelCaps 模型 id → 能力列表（chat/vision/image/decision）。
+	// 与 Models 并列而非嵌进去：models_json 存的是纯字符串数组，已被多处消费。
+	ModelCaps map[string][]string `json:"model_caps,omitempty"`
+	Enabled   bool                `json:"enabled"`
+	CreatedAt int64               `json:"created_at"`
+	UpdatedAt int64               `json:"updated_at"`
+	APIKeyEnc []byte              `json:"-"`
+	HasAPIKey bool                `json:"has_api_key"`
 }
 
 // TokenKind 令牌类型常量。

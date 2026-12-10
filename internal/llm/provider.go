@@ -28,11 +28,51 @@ const (
 // Message 一条对话消息。
 type Message struct {
 	Role       Role
-	Content    string
+	Content    string     // 纯文本正文（Parts 为空时即唯一的 content）
 	Name       string     // tool 消息对应的工具名（部分协议需要）
 	ToolCalls  []ToolCall // assistant 发起的工具调用
 	ToolCallID string     // tool 消息对应的调用 ID
+	// Parts 多模态内容片段（**可选**，零值 nil 表示纯文本消息）。
+	//
+	// 为什么必须在这一层加：OpenAI 兼容协议里 `content` 既可以是字符串，也可以是
+	// `[{type:"text"},{type:"image_url",image_url:{url:"data:..."}}]` 数组。
+	// 改造前 Message 只有 string Content，图片字节永远无法进入模型上下文，
+	// 表现为「用户发了截图，模型答非所问」（附件子系统落地但视觉通道断链）。
+	//
+	// 铁律：Parts 为空时适配器必须输出**与旧实现逐字节一致**的字符串 content，
+	// 保证所有既有调用点（纯文本对话/工具回灌）零回归。
+	Parts []ContentPart
+	// AttachmentIDs 该消息引用到的附件内容寻址 ID（sha256 列表，**纯 ID 语义**）。
+	//
+	// 为什么放在这里：历史消息的附件元信息落在会话库 attachments_json 列里，
+	// 上层（agent）把 model.Message 转成 llm.Message 时会丢失它，导致「跨轮补看
+	// 上一轮图片」无处取证。这里只承载 ID，由上层按需把字节转成 Parts；
+	// 适配器序列化时**完全不感知**该字段（不属于协议字段）。
+	AttachmentIDs []string
 }
+
+// ContentPart 多模态内容片段（text / image）。
+//
+// 设计取舍：这里刻意**不**暴露 data URL 字符串，只带图片原始字节 + MIME，
+// 由适配器在序列化时编码成 `data:<mime>;base64,<...>`（协议形态属于适配器职责，
+// 上层不需要懂 base64，也不会在上下文里长期持有多份大字符串副本）。
+type ContentPart struct {
+	// Type 片段类型：ContentPartText | ContentPartImage。
+	Type string
+	// Text 文本片段正文（Type=ContentPartText 时有效）。
+	Text string
+	// Image 图片原始字节（Type=ContentPartImage 时有效）。
+	Image []byte
+	// MIME 图片媒体类型（如 image/png）。空时上层应自行嗅探，适配器不猜。
+	MIME string
+}
+
+const (
+	// ContentPartText 文本片段。
+	ContentPartText = "text"
+	// ContentPartImage 图片片段（OpenAI 兼容协议里以 image_url + data URL 表达）。
+	ContentPartImage = "image"
+)
 
 // ToolCall 模型发起的工具调用（完整形态）。
 type ToolCall struct {

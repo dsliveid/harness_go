@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -325,11 +326,68 @@ type oaToolCall struct {
 }
 
 type oaMessage struct {
-	Role       string       `json:"role"`
-	Content    string       `json:"content"`
+	Role string `json:"role"`
+	// Content 为 any 而不是 string：OpenAI 兼容协议允许 content 是字符串
+	// **或** 多模态片段数组（[{"type":"text"},{"type":"image_url",...}]）。
+	//
+	// 为什么改成 any 且必须保持逐字节兼容：纯文本消息仍写入 **string**，
+	// 序列化结果与改造前完全一致（既有前缀缓存/测试零回归）；
+	// 只有带 Parts 的多模态消息才写入数组。
+	Content    any          `json:"content"`
 	Name       string       `json:"name,omitempty"`
 	ToolCalls  []oaToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string       `json:"tool_call_id,omitempty"`
+}
+
+// oaContentPart 多模态片段（形态对齐 image_openai.go 的 visionContentPart，
+// 保证同一厂商对两条链路的请求体形状一致）。
+type oaContentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *visionImgURL `json:"image_url,omitempty"`
+}
+
+// buildContent 把消息的 Parts 编码成 OpenAI 兼容的 content 值。
+//
+// 返回 string 表示纯文本（与旧实现等价）；返回 []oaContentPart 表示多模态数组。
+// 规则：
+//   - Parts 为空 → 直接返回 m.Content（**逐字节兼容**，绝不多包一层数组）；
+//   - Parts 非空 → 数组：文本片段原样、图片片段转 data URL；
+//   - 图片字节为空或类型未知（非 ContentPartImage）→ 跳过（不构造半截片段）；
+//   - 数组最终为空（Parts 全是不可用片段）→ 回落文本，绝不下发空数组。
+func buildContent(m Message) any {
+	if len(m.Parts) == 0 {
+		return m.Content
+	}
+	parts := make([]oaContentPart, 0, len(m.Parts)+1)
+	for _, p := range m.Parts {
+		switch p.Type {
+		case ContentPartText:
+			if p.Text == "" {
+				continue
+			}
+			parts = append(parts, oaContentPart{Type: "text", Text: p.Text})
+		case ContentPartImage:
+			if len(p.Image) == 0 {
+				continue
+			}
+			mime := strings.TrimSpace(p.MIME)
+			if mime == "" {
+				mime = sniffMIME(p.Image)
+			}
+			dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.Image)
+			parts = append(parts, oaContentPart{Type: "image_url", ImageURL: &visionImgURL{URL: dataURL}})
+		}
+	}
+	if len(parts) == 0 {
+		return m.Content
+	}
+	// 纯文本正文不是空串时补一条 text 片段置首：
+	// 有的网关对「只有 image_url 没有 text」的数组会报非法（text 片段可缺失但更稳妥）。
+	if strings.TrimSpace(m.Content) != "" {
+		parts = append([]oaContentPart{{Type: "text", Text: m.Content}}, parts...)
+	}
+	return parts
 }
 
 type oaToolDef struct {
@@ -350,8 +408,11 @@ func (p *OpenAICompat) buildBody(req ChatRequest) ([]byte, error) {
 	}
 	for _, m := range req.Messages {
 		om := oaMessage{
-			Role:       string(m.Role),
-			Content:    m.Content,
+			Role: string(m.Role),
+			// 🚨 必须走 buildContent 而不是直接赋 m.Content：
+			// 图片只能以 content 数组的 image_url 片段送进模型，直接赋 string 会把
+			// Parts 静默丢掉 —— 「用户发了图、模型说没收到」正是这么产生的。
+			Content:    buildContent(m),
 			Name:       m.Name,
 			ToolCallID: m.ToolCallID,
 		}

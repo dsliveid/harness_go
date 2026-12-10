@@ -13,7 +13,7 @@
  *   - 错误统一为 `ApiError`（携带 code / status / trace_id，trace_id 与后端日志一致）。
  */
 
-import type { AccessMode, Approval, ApprovalRule, DataScopeGrant, FileDiff, Message, MessagePage, Project, ProjectApprovalRule, ProjectLink, Run, RunStatus, Session, ToolCall, Risk, ToolPolicy, ToolStatus, Workspace, WorkspaceKind } from '../types'
+import type { AccessMode, Approval, ApprovalRule, Attachment, DataScopeGrant, FileDiff, Message, MessagePage, Project, ProjectApprovalRule, ProjectLink, Run, RunStatus, Session, ToolCall, Risk, ToolPolicy, ToolStatus, Workspace, WorkspaceKind } from '../types'
 import { SseClient, type SseState as SseStateName, type SseStateInfo } from './sse'
 import { extractFileDiff, extractResultContent } from './toolDiff'
 import {
@@ -172,6 +172,13 @@ export interface StartRunOptions {
   sessionId: string
   input: string
   modelRef?: string
+  /**
+   * 本轮附件（对话框粘贴的截图 / 选中的文件）。
+   *
+   * 必须是**已上传**的元信息（先调 uploadAttachment 拿 hash）。
+   * 服务端会做存在性校验：hash 不存在 → 400，整轮请求被拒（不会静默丢弃）。
+   */
+  attachments?: Attachment[]
   /** 流式事件回调（UI 侧再做 ~50ms 批量提交） */
   onEvent: (e: StreamEvent) => void
   /**
@@ -631,6 +638,25 @@ export interface ApiClient {
   /** 从备份 zip 恢复（POST /data/restore，multipart 上传） */
   restoreData(file: File): Promise<RestoreResult>
 
+  // ---- 对话附件（对话框粘贴截图 / 选择文件） ----
+  /**
+   * 上传一个附件（POST /api/v1/attachments，body 为二进制本身）。
+   *
+   * 返回内容寻址的元信息（sha256 hash + 规范化后的文件名/MIME/体积），
+   * 随后的 startRun 只需带这份元信息即可。
+   *
+   * 失败原样抛 ApiError（超限 400 / 未接线 503），绝不静默兜底 ——
+   * 静默失败会让用户以为图发出去了，实际模型什么也没收到。
+   */
+  uploadAttachment(file: File): Promise<Attachment>
+  /**
+   * 附件下载/预览地址（GET /api/v1/attachments/{hash}）。
+   *
+   * 直接用于 `<img src>` / `<a href>`：同源请求会带上会话 Cookie，无需额外凭证。
+   * ⚠️ 不走 `request()`：该端点返回二进制流，不是 JSON 契约。
+   */
+  attachmentUrl(hash: string): string
+
   // ---- 工具分发 P1 发布侧：可发布制品目录（router.go:261-262） ----
   /**
    * 列出可发布制品（GET /artifacts?kind=&device_id=）。
@@ -1043,6 +1069,9 @@ export function toUiMessages(list: ApiMessage[], sessionId: string): Message[] {
         : undefined,
       createdAt: m.created_at,
       tokens: m.token_count || undefined,
+      // 附件（用户消息）：历史回放据此渲染缩略图/文件芯片。
+      // 解析失败一律当无附件（元信息是展示增强项，不能连累正文渲染）。
+      ...(attsOfMessage(m).length > 0 ? { attachments: attsOfMessage(m) } : {}),
       // 消息级用量（历史回放路径）：promptTokens 是缓存命中率分母，
       // cachedTokens 是分子，durationMs 是步耗时。三者缺任一都会让
       // TurnFooterBar 的对应徽标消失（服务端此前从不写这两列，导致
@@ -1050,6 +1079,36 @@ export function toUiMessages(list: ApiMessage[], sessionId: string): Message[] {
       ...parseMessageUsage(m.usage),
       // 服务端消息级回滚（S10）置灰的消息：保留可见、上下文组装已排除（hidden）
       ...(m.hidden ? { reverted: true, revertedAt: m.created_at } : {}),
+    })
+  }
+  return out
+}
+
+/**
+ * 从 DB 的 `attachments`（null: attachments_json）解析消息附件。
+ *
+ * 服务端写入 `[{hash,name,size,mime}]`。三条容错铁律：
+ *   - 非数组 / 元素不是对象 → 跳过该元素（老数据可能只有 hash 字段）；
+ *   - hash 缺失或非字符串 → 整个元素丢弃（没有 hash 就无法下载，展示它只会误导）；
+ *   - 其余字段类型不符 → 该字段当缺省（不因此丢掉整条附件）。
+ * 解析失败绝不抛异常：附件是展示增强项，不能连累整条消息渲染。
+ */
+function attsOfMessage(m: ApiMessage): Attachment[] {
+  const raw = m.attachments
+  if (!Array.isArray(raw)) return []
+  const out: Attachment[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const hash = typeof rec.hash === 'string' ? rec.hash : ''
+    if (!hash || seen.has(hash)) continue
+    seen.add(hash)
+    out.push({
+      hash,
+      ...(typeof rec.name === 'string' && rec.name ? { name: rec.name } : {}),
+      ...(typeof rec.size === 'number' && rec.size > 0 ? { size: rec.size } : {}),
+      ...(typeof rec.mime === 'string' && rec.mime ? { mime: rec.mime } : {}),
     })
   }
   return out
@@ -1651,7 +1710,15 @@ export const realApi: ApiClient = {
     const created = await request<CreateRunResponse>(API_PATHS.runs(opts.sessionId), {
       method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify({ input: opts.input, model_ref: opts.modelRef }),
+      body: JSON.stringify({
+        input: opts.input,
+        model_ref: opts.modelRef,
+        // 附件元信息随 Run 一并提交（服务端做 hash 存在性校验后落库）。
+        // 缺省不发送该字段：旧服务端忽略未知字段，纯文本消息行为完全不变。
+        ...(opts.attachments && opts.attachments.length > 0
+          ? { attachments: opts.attachments.map((a) => ({ hash: a.hash, name: a.name, size: a.size, mime: a.mime })) }
+          : {}),
+      }),
     })
     // 创建后立刻订阅（fromSeq 缺省 = 从头补发，新建 Run 不能漏首屏事件）
     return realApi.attachRun({ ...opts, runId: created.run_id })
@@ -1751,6 +1818,35 @@ export const realApi: ApiClient = {
       headers: authHeaders(),
     })
     return res.items ?? []
+  },
+
+  /**
+   * 上传对话附件（POST /api/v1/attachments）。
+   *
+   * body 直接是 File 本身（服务端按 raw body 流式落盘），文件名走
+   * X-Attachment-Name 头（URL 编码，避免非 ASCII 头乱码）。
+   */
+  async uploadAttachment(file) {
+    const res = await request<Attachment>(API_PATHS.attachments, {
+      method: 'POST',
+      headers: {
+        ...authHeaders(),
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-Attachment-Name': encodeURIComponent(file.name || 'attachment'),
+      },
+      body: file,
+    })
+    return res
+  },
+
+  /**
+   * 附件地址（GET /api/v1/attachments/{hash}）。
+   *
+   * 刻意不校验 hash 形态：非法 hash 由服务端 400，前端拿到破图即可，
+   * 不该在渲染层抛异常（一张图挂掉不能连累整个消息列表）。
+   */
+  attachmentUrl(hash) {
+    return toAbsolute(API_PATHS.attachment(hash))
   },
 
   async getTools() {
