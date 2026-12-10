@@ -101,7 +101,10 @@ func TestToolNotInstalledFallbackDecision(t *testing.T) {
 			spec: toolapi.Spec{Name: "run_command", Executor: toolapi.ExecutorAny,
 				Requires: []string{"process"}},
 			want: false,
-			why:  "requires=process 是端侧独占，服务端根本跑不了",
+			// 注意理由：不是「端侧独占 process」，而是「命令执行两端语义不等价」
+			// ——跑在用户机器 vs 跑在服务器，副作用落在不同机器上。
+			// 详见 `deviceOnlyRequires` 的注释（2026-12 修正了原先的错误表述）。
+			why: "命令执行两端语义不等价，回落会在错误的机器上产生副作用",
 		},
 		{
 			name: "todo",

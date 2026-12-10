@@ -79,6 +79,20 @@ export function ApprovalBar() {
         </div>
       )}
 
+      {/* 🔴 批准命令 = 授权以当前用户身份运行任意程序（2026-12 端侧下沉后必显）
+          这条不是免责声明，而是让用户知道自己在批准什么：
+          - 命令能读到 ~/.ssh、~/.aws 这类凭据文件（环境变量白名单挡不住磁盘凭据）；
+          - 命令能发起任意网络请求；
+          - cwd 只约束**起点**，进程可以 cd 出去。
+          用户看不到这条时，会误以为"批准跑 go test"只影响工作区。 */}
+      {isCmd && (
+        <div className="mt-1.5 rounded-md border border-warn/25 bg-warn/[0.06] px-2.5 py-1.5 text-[11px] text-warn/90 leading-relaxed">
+          批准后将<strong className="font-semibold">以你的用户身份运行该程序</strong>：
+          它能读取本机任意文件（含凭据）、发起网络请求，且不受工作目录限制。
+          命令造成的文件变更<strong className="font-semibold">不在快照回滚范围内</strong>。
+        </div>
+      )}
+
       {isData && scope && (
         <div className="mt-1.5 text-[11px] text-inkfaint leading-relaxed">
           该请求触达「{DATA_SCOPE_LABEL[scope]}」：{DATA_SCOPE_HINT[scope]}。
