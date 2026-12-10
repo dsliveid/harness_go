@@ -122,6 +122,9 @@ func NewRouter(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/v1/sessions/{sid}/rollbacks", h.listRollbacks)
 	mux.HandleFunc("POST /api/v1/sessions/{sid}/rollbacks/{rid}/reapply", h.reapplyRollback)
 	mux.HandleFunc("GET /api/v1/sessions/{sid}/snapshots", h.listSessionSnapshots)
+	// 端侧快照占用（D-UI）：数字来自用户机器，服务端现场经设备通道查询。
+	// 设备离线时 fail-closed 报错，绝不返回 0（那会让 UI 谎报"没占用"）。
+	mux.HandleFunc("GET /api/v1/sessions/{sid}/snapshots/usage", h.getSnapshotUsage)
 	// 会话租约（C-6）：跨端写者归属与 epoch，前端用于展示「谁在写」
 	mux.HandleFunc("GET /api/v1/sessions/{sid}/lease", h.getSessionLease)
 

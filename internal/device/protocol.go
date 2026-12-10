@@ -109,10 +109,12 @@ func (t MessageType) IsTaskFrame() bool {
 // 🚨 **新增帧类型时必须同步本白名单**（2026-12 实测事故，勿重犯）：
 // 曾经 `MsgWorkspaceInvoke` / `MsgWorkspaceInvokeResult` 两帧常量已定义、
 // 收发两侧都实现好了，却**漏加在这里**。后果是一整条断连风暴：
-//   ① 端侧执行完能力原语 → 回 `workspace.invoke.result`；
-//   ② 服务端 `env.Validate()` → `Valid()` 返回 false → 回 `error{device.bad_frame}`；
-//   ③ 端侧把 error 帧当致命错误 → 断开重连；
-//   ④ 重连瞬间服务端判离线 → **R3 取消进行中的对话** → 工具报 `fs.invoke_cancelled`。
+//
+//	① 端侧执行完能力原语 → 回 `workspace.invoke.result`；
+//	② 服务端 `env.Validate()` → `Valid()` 返回 false → 回 `error{device.bad_frame}`；
+//	③ 端侧把 error 帧当致命错误 → 断开重连；
+//	④ 重连瞬间服务端判离线 → **R3 取消进行中的对话** → 工具报 `fs.invoke_cancelled`。
+//
 // 表现是「设备每 N 秒莫名断连一次」（实为每个走能力代理的工具调用触发一次），
 // 排查了多轮才定位。`protocol_test.go` 有一条守护测试遍历所有常量断言 Valid()。
 func (t MessageType) Valid() bool {
@@ -326,6 +328,17 @@ const (
 	// 快照的 meta.json 在用户机器上可被篡改，若直接信任其中记录的路径写盘，
 	// 就等于给远程开了一个不经沙箱的写盘入口。
 	WorkspaceOpRestoreSnapshot = "restore_snapshot"
+	// WorkspaceOpSnapshotUsage 查询端侧快照仓库占用（2026-12 D-UI）。
+	//
+	// 语义：只读统计，端侧回 Size（总字节数）与 SnapshotCount（条数）。
+	// 存在的原因：端侧快照目录在**用户机器**上，服务端无法 stat；
+	// 用户界面上因此看不到"快照占了多少磁盘"，风险是静默占满且无人知晓。
+	//
+	// 🚨 端侧必须走只读路径（不建目录、不淘汰、不改文件）：
+	// 一个查询接口把用户可回滚的内容删掉，是本模块最坏的方向。
+	// 若设备未装配快照能力，端侧必须回 unsupported —— **绝不返回 0**，
+	// 否则 UI 会显示"占用 0 字节"，用户以为一切正常。
+	WorkspaceOpSnapshotUsage = "snapshot_usage"
 )
 
 // WorkspaceInvokePayload 能力原语调用请求（服→端）。
@@ -389,6 +402,12 @@ type WorkspaceInvokeResultPayload struct {
 	// 可选字段（omitempty）：旧端侧不发送时该键不出现，服务端按 nil 跳过，
 	// 行为与改造前逐字一致。
 	Snapshot *WorkspaceSnapshotMeta `json:"snapshot,omitempty"`
+	// SnapshotCount 端侧快照仓库的**快照条数**（仅 snapshot_usage 成功时给出，2026-12 D-UI）。
+	//
+	// 为什么不复用 Size 一个字段装两个值：Size 在全链路已有明确语义
+	// （读写字节数），塞条数进去会让调用方无法区分。条数与 Size（总字节数）
+	// 共同回答「占了多大、多少条」。
+	SnapshotCount int64 `json:"snapshot_count,omitempty"`
 	// OK 是否成功。false 时必须带 Code 与 Error。
 	OK bool `json:"ok"`
 	// Code 端侧错误码（path_denied / path_not_found / bad_args / io / timeout），

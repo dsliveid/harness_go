@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
-import { AlertCircle, ChevronDown, ChevronRight, RotateCcw } from 'lucide-react'
+import { AlertCircle, ChevronDown, ChevronRight, HardDrive, RotateCcw } from 'lucide-react'
 import { api } from '../../lib/api'
-import type { Rollback, Snapshot } from '../../lib/apiTypes'
+import type { Rollback, Snapshot, SnapshotUsage } from '../../lib/apiTypes'
 import { useSessions } from '../../stores/sessionStore'
 import { useUI } from '../../stores/uiStore'
 import { Badge, Button, cn } from '../../components/ui'
@@ -56,6 +56,79 @@ function errText(e: unknown) {
   return String(e)
 }
 
+/**
+ * 端侧快照占用条（D-UI）。
+ *
+ * ## 为什么必须区分 scope
+ *
+ * 端侧快照目录是**设备全局**的（不按会话隔离）。若把这条数字说成"本会话占用"，
+ * 用户在两个会话之间切换时看到同样的 12.3 MB 会困惑。因此 `scope=none` 时
+ * 根本不展示数字，只说"该会话未绑定设备"。
+ *
+ * ## 三态渲染
+ * - `usage === null && !usageErr`：尚未查到 → 不渲染（避免闪一下假 0）
+ * - `usageErr`：查询失败 → 展示真实错误（**绝不显示 0**）
+ * - 有 usage：展示进度条；超 80% 变琥珀、超 100% 变红
+ */
+function UsageBar({ usage, error }: { usage: SnapshotUsage | null; error: string | null }) {
+  if (error) {
+    return (
+      <div className="rounded-lg border border-warn/40 bg-warn/[0.07] px-3 py-2 text-[11px] text-warn flex items-start gap-2">
+        <AlertCircle size={13} className="mt-0.5 shrink-0" />
+        <div className="leading-relaxed">
+          <div className="font-medium">无法获取设备快照占用（不显示为 0，以免掩盖真实占用）</div>
+          <div className="font-mono opacity-80 break-all">{error}</div>
+        </div>
+      </div>
+    )
+  }
+  if (!usage) return null
+
+  if (usage.scope === 'none') {
+    return (
+      <div className="rounded-lg border border-edge bg-panel2/50 px-3 py-2 text-[11px] text-inkfaint flex items-center gap-2">
+        <HardDrive size={13} className="shrink-0" />
+        <span>{usage.reason ?? '该会话未绑定设备，端侧无快照占用'}</span>
+      </div>
+    )
+  }
+
+  const limitBytes = usage.limit_bytes ?? 500 * 1024 * 1024
+  const limitCount = usage.limit_count ?? 100
+  // 取「字节占比」与「条数占比」的较大者作为压力值：任一维度到顶都会触发淘汰。
+  const ratio = Math.max(
+    limitBytes > 0 ? usage.bytes / limitBytes : 0,
+    limitCount > 0 ? usage.count / limitCount : 0,
+  )
+  const pct = Math.min(100, Math.round(ratio * 100))
+  const tone =
+    ratio >= 1 ? 'text-err' : ratio >= 0.8 ? 'text-warn' : 'text-inkfaint'
+  const barTone = ratio >= 1 ? 'bg-err' : ratio >= 0.8 ? 'bg-warn' : 'bg-accent'
+
+  return (
+    <div className="rounded-lg border border-edge bg-panel2/50 px-3 py-2 text-[11px] space-y-1.5">
+      <div className={cn('flex items-center gap-2', tone)}>
+        <HardDrive size={13} className="shrink-0" />
+        <span className="flex-1">
+          设备快照 <span className="font-mono">{fmtSize(usage.bytes)}</span>
+          <span className="opacity-70"> / {fmtSize(limitBytes)}</span>
+          <span className="opacity-70">
+            {' '}· {usage.count} / {limitCount} 条
+          </span>
+        </span>
+        <span className="font-mono opacity-70">{pct}%</span>
+      </div>
+      <div className="h-1 rounded-full bg-edge overflow-hidden">
+        <div className={cn('h-full transition-all', barTone)} style={{ width: `${pct}%` }} />
+      </div>
+      <div className="text-[10px] opacity-70 leading-relaxed">
+        · 这是该设备整体的快照占用（不按会话隔离）
+        {ratio >= 1 && '；已达上限，将开始淘汰最旧的快照'}
+      </div>
+    </div>
+  )
+}
+
 export function RollbackHistoryPanel() {
   const currentId = useSessions((s) => s.currentId)
   const toast = useUI((s) => s.toast)
@@ -66,6 +139,11 @@ export function RollbackHistoryPanel() {
   const [error, setError] = useState<string | null>(null)
   const [openId, setOpenId] = useState<string | null>(null)
   const [reapplyingId, setReapplyingId] = useState<string | null>(null)
+  // 端侧快照占用（D-UI）。三态必须严格区分：
+  //   undefined = 还没查到；null = 查失败（展示错误）；对象 = 真实数字。
+  // 🚨 查失败绝不能落成 0：那会让用户以为"没占用"，正是本功能要消除的盲区。
+  const [usage, setUsage] = useState<SnapshotUsage | null>(null)
+  const [usageErr, setUsageErr] = useState<string | null>(null)
 
   const load = useCallback(
     async (sessionId: string) => {
@@ -86,6 +164,18 @@ export function RollbackHistoryPanel() {
       } finally {
         setLoading(false)
       }
+
+      // 端侧占用**单独**请求、单独容错：它依赖设备在线，
+      // 设备离线不该连带把回滚历史/快照列表一起打成错误态
+      // （那些是服务端数据，与设备无关）。
+      try {
+        setUsage(await api.getSnapshotUsage(sessionId))
+        setUsageErr(null)
+      } catch (e) {
+        // 🚨 失败时把 usage 置 null 并保留错误文案 —— 绝不落成 0。
+        setUsage(null)
+        setUsageErr(errText(e))
+      }
     },
     [],
   )
@@ -96,9 +186,14 @@ export function RollbackHistoryPanel() {
       setSnapshots([])
       setError(null)
       setOpenId(null)
+      setUsage(null)
+      setUsageErr(null)
       return
     }
     setOpenId(null)
+    // 切会话时先清掉上一会话的占用，避免把 A 设备的数字闪现在 B 会话里
+    setUsage(null)
+    setUsageErr(null)
     void load(currentId)
   }, [currentId, load])
 
@@ -129,6 +224,9 @@ export function RollbackHistoryPanel() {
 
   return (
     <div className="space-y-3">
+      {/* 设备快照占用（D-UI）：让"静默占满磁盘"变成界面上可见的数字 */}
+      <UsageBar usage={usage} error={usageErr} />
+
       <div className="rounded-lg border border-edge bg-panel2/50 p-2.5 text-[11px] text-inkfaint space-y-0.5">
         <div>· 回滚为物理写回：每个路径恢复受影响工具事件中「最早」的 before 快照</div>
         <div>· 重新应用恢复「最晚」的 after 快照，并恢复被置灰消息；每次回滚仅可重放一次</div>

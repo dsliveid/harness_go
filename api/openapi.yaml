@@ -1059,6 +1059,57 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/Snapshot" }
+  /api/v1/sessions/{sid}/snapshots/usage:
+    parameters:
+      - $ref: "#/components/parameters/SessionID"
+    get:
+      tags: [sessions]
+      summary: 端侧快照仓库占用（D-UI：让"静默占满磁盘"变成界面上可见的数字）
+      description: |
+        端侧快照目录在**用户机器**上，服务端无法 stat，故本端点会经设备通道实时查询
+        并返回"此刻那台机器上的真实占用"。
+
+        🚨 **fail-closed**：设备离线 / 未绑设备 / 查询通道未装配 → 一律返回错误。
+        绝不返回 0 —— 那会让 UI 显示"占用 0 字节"，用户以为一切正常，
+        而磁盘可能正在被静默占满（这正是本功能要解决的问题本身）。
+
+        ## scope 决定措辞
+        - `device`：数字是**整台设备**的（端侧快照目录不按会话隔离），不是本会话占用；
+        - `none`：该会话未绑定设备（跑在服务端本地），端侧无快照，不展示数字。
+      responses:
+        "200":
+          description: 设备快照占用（scope=device）或"该会话无设备快照"（scope=none）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, bytes, count]
+                properties:
+                  scope:
+                    type: string
+                    enum: [device, none]
+                  device_id:
+                    type: string
+                    description: 仅 scope=device 时给出
+                  bytes:
+                    type: integer
+                    format: int64
+                    description: 快照目录总占用字节数
+                  count:
+                    type: integer
+                    format: int64
+                    description: 快照条数
+                  limit_bytes:
+                    type: integer
+                    format: int64
+                    description: 上限字节数（**展示值**，端侧常量在用户机器二进制里，服务端读不到）
+                  limit_count:
+                    type: integer
+                    format: int64
+                    description: 上限条数（同上，仅用于画进度条）
+                  reason:
+                    type: string
+                    description: scope=none 时的可读原因
   /api/v1/sessions/{sid}/active-run:
     parameters:
       - $ref: "#/components/parameters/SessionID"

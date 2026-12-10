@@ -830,6 +830,12 @@ func run() error {
 	var devicePathQuery *device.PathQuery
 	// 能力代理 RPC（nil = 设备域未启用 ⇒ 工具读写一律走服务端本地，行为与改造前一致）
 	var deviceWorkspaceProxy *device.WorkspaceProxy
+	// 会话 → 执行端设备解析器（快照 D-UI 与能力代理共用同一实例）。
+	//
+	// 只建一次而不是每次现建：它本身无状态但没有必要反复分配；
+	// 更重要的是「会话归属哪台设备」的判定只应有一处真源 ——
+	// 两套实现（能力代理一套、占用查询一套）必然漂移，这是本项目踩过的坑。
+	var sessionDeviceResolver *service.SessionDeviceResolver
 	// 设备状态广播总线（供 /api/v1/devices/events SSE 实时推送上下线）。
 	// 与 events.Bus 是**两套**总线：后者是 per-Run 序号流，设备状态是「当前态」。
 	deviceState := device.NewStateBus(device.StateBusOptions{})
@@ -924,6 +930,8 @@ func run() error {
 		// 能力代理（2026-12）：把 `.harness/` 的读写下沉到用户机器上的对应设备。
 		// 与 PathQuery 并列（同为非任务帧 RPC），但承载的是文件读写原语。
 		deviceWorkspaceProxy = device.NewWorkspaceProxy(deviceHub, logger)
+		// 会话 → 设备解析器：能力代理、快照占用查询共用同一实例（单一真源）。
+		sessionDeviceResolver = service.NewSessionDeviceResolver(mainStore, logger)
 		deviceGateway = device.NewGateway(device.GatewayOptions{
 			Log:            logger,
 			Hub:            deviceHub,
@@ -948,7 +956,7 @@ func run() error {
 		// 未启用设备域时整段不执行 ⇒ toolRunner 的两个字段都是 nil ⇒ 代理关闭
 		// ⇒ 行为与改造前逐字一致。
 		toolRunner.WithCapabilityProxy(
-			service.NewSessionDeviceResolver(mainStore, logger),
+			sessionDeviceResolver,
 			device.NewProxyFactory(deviceWorkspaceProxy),
 		)
 		logger.Info("工作区能力代理已接线（会话绑定设备时 .harness 读写下沉到用户机器）")
@@ -1007,6 +1015,24 @@ func run() error {
 			},
 		))
 		logger.Info("端侧快照恢复通道已接线（回滚 device-local 快照时经设备通道写回）")
+
+		// 快照 D-UI：端侧快照占用查询通道（前端展示"设备上快照占了多少磁盘"）。
+		//
+		// 与恢复通道同一 proxy、同一份 workspaceRoots 注入：两者都是"问设备要快照相关
+		// 信息"，只是一个是写盘（有副作用）、一个是只读统计。
+		// 未启用设备域时 proxy 为 nil ⇒ probe 为 nil ⇒ handler 明确报「未接线」，
+		// 绝不返回 0（那会让 UI 谎报"没占用"，正是 D-UI 要解决的问题本身）。
+		rollbackSvc.SetDeviceSnapshotUsage(device.NewSnapshotUsageProbe(
+			deviceWorkspaceProxy,
+			func(rctx context.Context, sid string) string {
+				root, rErr := execRootResolver.ResolveWorkspaceRoot(rctx, sid)
+				if rErr != nil {
+					return ""
+				}
+				return root
+			},
+		))
+		logger.Info("端侧快照占用查询通道已接线（前端可展示设备快照占用）")
 	}
 	if !cfg.Workspace.EnforceFSRoots {
 		// 显式降级必须高亮：这意味着任何登录用户都能把项目目录指向主机任意位置。
@@ -1081,6 +1107,15 @@ func run() error {
 		DeviceTask:   deviceTaskPort,
 		ToolRisk:     toolRunner.Risk,
 		ApprovalGate: gate,
+		// 会话执行端设备解析（快照 D-UI：查询设备占用时要先知道是哪台机器）。
+		//
+		// 🚨 必须先判空再取方法值：`*service.SessionDeviceResolver` 为 nil 时
+		// 直接取 `nil.ResolveSessionDevice` 会得到「非 nil 函数持有 nil 接收者」，
+		// handler 的 fail-closed 检查会失效并在调用时 panic
+		// （本项目在 DeviceTask 端口上已踩过同一坑，见上方 deviceTaskPort）。
+		//
+		// nil ⇒ handler 明确报「未接线」，绝不返回 0（那会让 UI 谎报"没占用"）。
+		SessionDevice: sessionDevicePort(sessionDeviceResolver),
 		// 会话列表级 SSE 总线（各端对话列表与状态实时刷新）。
 		SessionEvents: sessionEvents,
 		Bus:           bus,
@@ -1270,6 +1305,21 @@ func resolveFSRoots(dataDir string, extra []string) (roots []string, restricted 
 		out = append(out, abs)
 	}
 	return out, restricted
+}
+
+// sessionDevicePort 把可能为 nil 的解析器转成 api.Deps 的函数类型。
+//
+// 🚨 为什么不能在 Deps 里直接写 `resolver.ResolveSessionDevice`：
+// Go 的方法值在接收者为 nil 时**仍然是有效（非 nil）的函数值**，
+// 调用它会在解引用接收者时 panic。handler 里的 `h.d.SessionDevice == nil`
+// fail-closed 检查会因此失效 —— 设备域未启用时不是"明确报未接线"，而是崩溃。
+//
+// 返回 nil 表示「该能力未装配」，handler 据此明确报错。
+func sessionDevicePort(r *service.SessionDeviceResolver) func(context.Context, string) (string, error) {
+	if r == nil {
+		return nil
+	}
+	return r.ResolveSessionDevice
 }
 
 // deviceWSHandler 把网关包装为可 nil 的 http.Handler（未启用设备域时返回 nil，

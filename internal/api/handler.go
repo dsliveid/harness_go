@@ -107,6 +107,15 @@ type Deps struct {
 	// （工具注册表没注入，仍可派发，只是无法分辨风险 → 保守按最高风险判定并走审批）。
 	// 把能力缺失也当成装配缺失会掩盖真实问题，故只降级为保守拒绝。
 	ToolRisk func(toolName string) (model.Risk, bool)
+	// SessionDevice 解析「会话的执行端设备 ID」（D-UI 快照占用查询用；nil 时该端点报装配缺失）。
+	//
+	// 为什么用函数而不是注入 *service.SessionDeviceResolver：
+	// 与 ToolRisk 同口径 —— api 层只依赖"能力"，实现由 cmd 装配点决定，
+	// 测试可注入一个返回固定值的假实现（不必造整个主库）。
+	//
+	// 返回 ("", nil) 表示该会话应走服务端本地（未绑工作空间 / 服务端空间 / 未绑设备）；
+	// 返回 error 表示无法确定执行端，调用方必须 fail-closed，绝不猜测。
+	SessionDevice func(ctx context.Context, sessionID string) (string, error)
 	// ApprovalGate 审批闸门（nil 时 /devices/tasks 返回 503 device.disabled）。
 	// 与产品侧工具执行复用同一闸门实例，只用其 Evaluate 做同步判定，绝不 Register/Await。
 	ApprovalGate *approval.Gate

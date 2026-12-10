@@ -65,6 +65,7 @@ import {
   type ProjectLinkDTO as ApiProjectLink,
   type ProjectDataGrantDTO as ApiProjectDataGrant,
   type Rollback,
+  type SnapshotUsage,
   type Run as ApiRun,
   type RunStatus as ApiRunStatus,
   type Session as ApiSession,
@@ -347,6 +348,16 @@ export interface ApiClient {
   listRollbacks(sessionId: string): Promise<Rollback[]>
   /** 会话快照锚点（后端时间倒序；GET /sessions/{sid}/snapshots → {items}） */
   listSessionSnapshots(sessionId: string): Promise<Snapshot[]>
+  /**
+   * 端侧快照仓库占用（D-UI；GET /sessions/{sid}/snapshots/usage）。
+   *
+   * 🚨 数字来自**用户机器**（服务端现场经设备通道查询），且是**设备全局**口径
+   * （端侧快照目录不按会话隔离），不是本会话占用。
+   *
+   * 设备离线 / 未接线时后端返回错误（绝不返回 0 假装"没占用"），
+   * 调用方必须把错误如实展示，不要吞成 0。
+   */
+  getSnapshotUsage(sessionId: string): Promise<SnapshotUsage>
 
   // ---- 项目级治理（阶段七：项目为服务端一等实体 + 项目审批规则） ----
   /** 全部项目（GET /projects → {items}） */
@@ -1475,6 +1486,13 @@ export const realApi: ApiClient = {
       headers: authHeaders(),
     })
     return res.items ?? []
+  },
+  async getSnapshotUsage(sessionId) {
+    // 不做任何兜底：后端在设备离线/未接线时明确报错，
+    // 前端吞成 0 会让用户以为"没占用"（正是本功能要消除的问题）。
+    return request<SnapshotUsage>(API_PATHS.sessionSnapshotUsage(sessionId), {
+      headers: authHeaders(),
+    })
   },
 
   // ---- 项目域（real：服务端为准） ----

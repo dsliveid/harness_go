@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"harness-go/internal/apperr"
+	"harness-go/internal/device"
 	"harness-go/internal/model"
 	"harness-go/internal/snapshot"
 	"harness-go/internal/store"
@@ -37,6 +38,26 @@ type RollbackServiceOptions struct {
 	// 端侧快照的内容在用户机器上，服务端 CAS 里没有。恢复必须经设备通道下发。
 	// nil = 不支持端侧回滚（遇 device-local 快照时明确报错，绝不静默跳过）。
 	DeviceSnapshots DeviceSnapshotRestorer
+	// DeviceSnapshotUsage 端侧快照占用查询端口（可选，2026-12 D-UI）。
+	//
+	// 端侧快照目录在用户机器上，服务端无法 stat，故「占了多大」只能问设备。
+	// nil = 不支持查询（handler 明确报错，绝不返回 0 假装"没占用"）。
+	DeviceSnapshotUsage DeviceSnapshotUsageQuerier
+}
+
+// DeviceSnapshotUsageQuerier 查询端侧快照仓库的占用（D-UI）。
+//
+// 实现方（device 包）负责把请求翻译成 workspace.snapshot_usage 帧。
+//
+// 返回值直接复用 `device.SnapshotUsage`：service 已经 import internal/device
+// （device_service.go 做设备域装配），不存在循环依赖；再定义一个同形结构
+// 只会多一处必须同步的重复类型。
+type DeviceSnapshotUsageQuerier interface {
+	// QuerySnapshotUsage 返回 deviceID 上快照仓库的占用。
+	//
+	// 🚨 语义是**设备全局**的（端侧快照目录不按会话隔离）。
+	// sessionID 仅用于解析会话工作区根并下发给端侧，不影响统计范围。
+	QuerySnapshotUsage(ctx context.Context, sessionID, deviceID string) (device.SnapshotUsage, error)
 }
 
 // DeviceSnapshotRestorer 让端侧按快照 ID 恢复文件（阶段 B）。
@@ -60,6 +81,7 @@ type RollbackService struct {
 	snaps    *snapshot.Store
 	now      func() time.Time
 	devices  DeviceSnapshotRestorer
+	usage    DeviceSnapshotUsageQuerier
 }
 
 // NewRollbackService 创建回滚服务。
@@ -74,7 +96,20 @@ func NewRollbackService(opts RollbackServiceOptions) *RollbackService {
 		snaps:    opts.Snapshots,
 		now:      now,
 		devices:  opts.DeviceSnapshots,
+		usage:    opts.DeviceSnapshotUsage,
 	}
+}
+
+// SetDeviceSnapshotUsage 装配端侧快照占用查询通道（D-UI）。
+//
+// 为什么用 setter 而不是构造入参：`cmd/harness-go/main.go` 的装配顺序是
+// 「先建 RollbackService（它被 API 层立即引用）→ 再由设备域建出处办实事例」，
+// 构造期拿不到。与 `SetDeviceSnapshots` 同一处理方式，保持一致。
+func (s *RollbackService) SetDeviceSnapshotUsage(q DeviceSnapshotUsageQuerier) {
+	if s == nil {
+		return
+	}
+	s.usage = q
 }
 
 // RevertRequest 一次回滚请求（mode 与对应目标字段必须配套）。
@@ -301,6 +336,30 @@ func (s *RollbackService) List(ctx context.Context, sessionID string) ([]model.R
 // SnapshotList 会话内快照锚点（时间倒序；UI 展示与手动恢复）。
 func (s *RollbackService) SnapshotList(ctx context.Context, sessionID string, limit int) ([]model.Snapshot, error) {
 	return s.snaps.ListBySession(ctx, sessionID, limit)
+}
+
+// SnapshotUsage 查询**端侧**快照仓库的占用（D-UI，设备全局口径）。
+//
+// ## 为什么必须显式传 deviceID 而不是服务端自己猜
+//
+// 端侧快照目录在用户机器上，服务端无法 stat。虽然 `SessionDeviceResolver`
+// 能解析"会话绑定哪台设备"，但占用是**设备全局**的——同一台设备可能被多个
+// 会话共用。由 handler 显式传入（默认取会话绑定的设备）比在这里隐式猜测
+// 更透明：调用方永远知道自己在问哪台机器。
+//
+// ## 🔴 fail-closed
+//
+// 未装配查询通道 / 设备离线 / 端侧回 unsupported → 一律返回 error。
+// 绝不返回 (0, 0)：那会让 UI 显示"占用 0 字节"，用户以为一切正常，
+// 而磁盘可能正在被静默占满。
+func (s *RollbackService) SnapshotUsage(
+	ctx context.Context, sessionID, deviceID string,
+) (device.SnapshotUsage, error) {
+	if s == nil || s.usage == nil {
+		return device.SnapshotUsage{}, apperr.New(
+			apperr.CodeUnavailable, "端侧快照占用查询未接线（设备通道缺失）")
+	}
+	return s.usage.QuerySnapshotUsage(ctx, sessionID, deviceID)
 }
 
 // —— 内部 ——

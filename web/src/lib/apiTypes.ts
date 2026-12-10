@@ -796,6 +796,9 @@ export const API_PATHS = {
   rollbackReapply: (sid: string, rid: string) =>
     `/api/v1/sessions/${sid}/rollbacks/${rid}/reapply`,
   sessionSnapshots: (sid: string) => `/api/v1/sessions/${sid}/snapshots`,
+  /* 端侧快照占用（D-UI）：数字来自用户机器，服务端现场经设备通道查询。
+     设备离线时后端明确报错，绝不返回 0。 */
+  sessionSnapshotUsage: (sid: string) => `/api/v1/sessions/${sid}/snapshots/usage`,
   /* 阶段 E：外部插件与工具市场 */
   mcpServers: '/api/v1/mcp/servers',
   mcpServer: (id: string) => `/api/v1/mcp/servers/${id}`,
@@ -1365,6 +1368,34 @@ export interface Snapshot {
   paths: SnapshotBinding[];
   size: number;
   created_at: number;
+}
+
+/**
+ * 端侧快照仓库占用（D-UI；GET /sessions/{sid}/snapshots/usage）。
+ *
+ * ## scope 决定措辞，绝不可混用
+ * - `device`：数字是**整台设备**的快照占用（端侧快照目录不按会话隔离）；
+ * - `none`：该会话未绑定设备（跑在服务端本地），端侧无快照，此时不展示数字；
+ * - 服务端**不会**在查询失败时返回本结构 —— 它直接给错误（避免谎报 0）。
+ *
+ * ## limit_* 是展示值，不是校验依据
+ * 端侧留存策略（100 条 / 500MB）编译在用户机器上的二进制里，服务端读不到，
+ * 故这两个上限是服务端硬编码的展示副本，仅用于画"已用 / 上限"进度条。
+ */
+export interface SnapshotUsage {
+  scope: 'device' | 'none';
+  /** 仅 scope=device 时给出。 */
+  device_id?: string;
+  /** 快照目录总占用字节数。 */
+  bytes: number;
+  /** 快照条数。 */
+  count: number;
+  /** 上限（字节），仅用于展示进度。 */
+  limit_bytes?: number;
+  /** 上限（条），仅用于展示进度。 */
+  limit_count?: number;
+  /** scope=none 时的可读原因。 */
+  reason?: string;
 }
 
 /** 参与回滚的工具事件快照对。 */
