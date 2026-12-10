@@ -90,27 +90,54 @@ var deviceOnlyRequires = map[string]struct{}{
 // canFallbackToServer 判定「设备空间下该工具能否回落服务端本地执行」。
 //
 // 判定顺序（每一步都必须有对应测试）：
-//  1. `Executor != server` → false。
-//     声明了 device/any 的工具**必须**在端侧跑，回落到服务端等于在错误的
-//     机器上执行（`tryDevice` 的 L3 铁律）。未声明 executor 的经
-//     `Spec.Normalized()` 补成 server，故会走到下一步。
+//  1. `Executor == server` → 进入「服务端专属工具」判定（步骤 2/3）；
+//     `Executor ∈ {device, any}` 时**默认不回落**，除非显式声明 `FallbackToServer`
+//     （步骤 4，2026-12 新增）。声明 device/any 的工具默认必须在端侧跑——
+//     回落到服务端等于在错误的机器上执行（`tryDevice` 的 L3 铁律）。
 //  2. 任一 `requires` 属于端侧独占资源 → false。
 //     它明确需要端侧子进程；当前无此类工具（`run_command` 是 any，不会到这一步），
 //     但代码要能拦住未来新增。
-//  3. 其余 → true（回落服务端本地）。
+//  3. 其余 server 类 → true（回落服务端本地）。
+//  4. `Executor ∈ {device, any}` 且 `FallbackToServer` 为真且 requires 不含端侧独占
+//     资源 → true。这是 browser 6 个工具的通道（见下）。
+//
+// ## 步骤 4 的存在理由（2026-12，勿删）
+//
+// 「端侧未安装该工具」有两种应对，必须按**执行语义是否等价**区分：
+//
+//	fs 7 个（read_file / write_file / glob …）：
+//	  端侧跑读的是用户机器，服务端跑读的是**服务器磁盘** → 不等价，绝不回落。
+//	  未安装 = 该设备功能确实缺失，显式失败才是诚实的。
+//
+//	browser 6 个（browser_text / click / screenshot …）：
+//	  两端抓同一个 URL、返回同形状结果，**语义等价**，差异只在「网络出口在哪台机器」。
+//	  端侧未安装（未升级的旧端侧）时回落到服务端，用户仍能用，只是访问不到内网目标；
+//	  若不回落，升级期的旧设备会**直接失去**原本可用的 browser 功能（功能回归）。
+//
+// 因此回落与否不能由 requires 推断，必须由工具自己**显式声明**
+// `Spec.FallbackToServer`（默认 false，保持全部既有行为不变）。
 //
 // 注意：本函数**只**回答「能否在服务端跑」，不回答「文件会落到哪」——
 // 后者由能力代理在 ctx 层决定（见文件头注释）。
 func canFallbackToServer(spec toolapi.Spec) bool {
 	s := spec.Normalized()
 
-	// 步骤 1：只有服务端专属工具才谈得上「回落服务端」。
-	// device/any 类工具不在此列——它们本来就该在端侧执行。
-	if s.Executor != toolapi.ExecutorServer {
+	// 步骤 1：executor 归属分派。
+	switch s.Executor {
+	case toolapi.ExecutorServer:
+		// 服务端专属工具：走步骤 2/3 的既有判据。
+	case toolapi.ExecutorDevice, toolapi.ExecutorAny:
+		// 端侧工具：默认不回落，只有显式声明 fallback_to_server 才放行到步骤 4。
+		if !s.FallbackToServer {
+			return false
+		}
+	default:
 		return false
 	}
 
-	// 步骤 2：需要端侧独占资源的工具不得回落。
+	// 步骤 2 / 4 共用：任一 requires 属于端侧独占资源 → 不得回落。
+	// 对 server 类它拦「未来新增的 server+process 工具」；
+	// 对声明了 FallbackToServer 的 any 类它拦「端侧独占资源在服务端根本跑不了」。
 	for _, req := range s.Requires {
 		if _, denied := deviceOnlyRequires[req]; denied {
 			return false
@@ -119,5 +146,6 @@ func canFallbackToServer(spec toolapi.Spec) bool {
 
 	// 步骤 3：纯服务端状态类（plan / todo / memory / decision / growth /
 	// subagent / skill / sop 等）→ 回落服务端本地执行。
+	// 步骤 4：显式声明 FallbackToServer 的 any 类（browser 6 个）→ 同样回落。
 	return true
 }

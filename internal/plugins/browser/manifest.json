@@ -13,6 +13,8 @@
       "description": "无头打开 URL 并提取渲染后的可见文本（适用于 JS 渲染页面；需本机 Chromium 系浏览器）",
       "schema_json": {"type":"object","properties":{"url":{"type":"string","description":"完整 URL（http/https）"},"wait_ms":{"type":"integer","description":"渲染等待毫秒（默认 1500）"}},"required":["url"]},
       "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
       "risk": "readonly"
     },
     {
@@ -20,6 +22,8 @@
       "description": "探测本机是否具备无头浏览器能力（返回可执行文件路径或缺失说明）",
       "schema_json": {"type":"object","properties":{}},
       "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
       "risk": "readonly"
     },
     {
@@ -27,6 +31,8 @@
       "description": "无头浏览器中点击匹配 CSS 选择器的元素（选择器未命中时显式报错，不静默成功）",
       "schema_json": {"type":"object","properties":{"url":{"type":"string","description":"可选：先导航到该 URL（http/https）；省略则在空白页执行"},"selector":{"type":"string","description":"CSS 选择器（必填）"},"wait_ms":{"type":"integer","description":"导航后渲染等待毫秒（默认 1500）"}},"required":["selector"]},
       "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
       "risk": "write"
     },
     {
@@ -34,6 +40,8 @@
       "description": "无头浏览器中聚焦匹配元素、写入文本并派发 input/change 事件（表单填写）",
       "schema_json": {"type":"object","properties":{"url":{"type":"string","description":"可选：先导航到该 URL（http/https）"},"selector":{"type":"string","description":"CSS 选择器（必填）"},"text":{"type":"string","description":"要写入的文本"},"wait_ms":{"type":"integer","description":"导航后渲染等待毫秒（默认 1500）"}},"required":["selector"]},
       "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
       "risk": "write"
     },
     {
@@ -41,6 +49,8 @@
       "description": "无头浏览器中滚动页面（direction=up/down/top/bottom，pixels 省略则一屏），返回滚动后的 scrollY",
       "schema_json": {"type":"object","properties":{"url":{"type":"string","description":"可选：先导航到该 URL（http/https）"},"direction":{"type":"string","enum":["up","down","top","bottom"],"description":"滚动方向（默认 down）"},"pixels":{"type":"integer","description":"滚动像素数（省略则一屏）"},"wait_ms":{"type":"integer","description":"导航后渲染等待毫秒（默认 1200）"}}},
       "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
       "risk": "readonly"
     },
     {
@@ -48,6 +58,8 @@
       "description": "无头浏览器截取页面 PNG 截图；给 path 则落盘到工作区相对路径（越界拒绝），否则返回 base64",
       "schema_json": {"type":"object","properties":{"url":{"type":"string","description":"可选：先导航到该 URL（http/https）"},"path":{"type":"string","description":"可选：工作区相对落盘路径（如 shots/a.png）"},"full_page":{"type":"boolean","description":"是否整页截图（默认 false = 仅视口）"},"wait_ms":{"type":"integer","description":"导航后渲染等待毫秒（默认 1500）"}}},
       "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
       "risk": "write"
     }
   ]

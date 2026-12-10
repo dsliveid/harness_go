@@ -78,16 +78,9 @@ var serverFallbackMatrix = []serverFallbackRow{
 	{"generate_image", nil, true, "图像生成：依赖服务端模型 provider，缺失时插件诚实报错"},
 	{"recognize_image", nil, true, "图像识别：依赖服务端视觉模型 provider，缺失时插件诚实报错"},
 
-	// ---------- 第 3 类：纯服务端状态 / 网络（8 个）—— 必须回落 ----------
-	// browser 6 个：requires=chromium，**不含 process** ⇒ 回落服务端执行是对的。
-	// 服务端配了 Chromium 就在服务端跑；没配则由插件返回「未检测到 Chromium」的
-	// 诚实错误（manifest.json:4 已承诺 requires 探测语义）。
-	{"browser_text", []string{"chromium"}, true, "requires=chromium 非端侧独占 ⇒ 回落正确"},
-	{"browser_probe", []string{"chromium"}, true, "requires=chromium 非端侧独占 ⇒ 回落正确"},
-	{"browser_click", []string{"chromium"}, true, "requires=chromium 非端侧独占 ⇒ 回落正确"},
-	{"browser_type", []string{"chromium"}, true, "requires=chromium 非端侧独占 ⇒ 回落正确"},
-	{"browser_scroll", []string{"chromium"}, true, "requires=chromium 非端侧独占 ⇒ 回落正确"},
-	{"browser_screenshot", []string{"chromium"}, true, "requires=chromium 非端侧独占 ⇒ 回落正确"},
+	// ---------- 第 3 类：服务端状态 / 网络（8 个）—— 必须回落 ----------
+	// ⚠️ browser 6 个**已迁出本行**（2026-12，方案 A）：它们现在声明 executor=any
+	// 且 fallback_to_server=true，走第 6 类的「显式回落」通道。详见下表。
 	{"start_long_task", nil, true, "长任务状态机：纯服务端状态"},
 	{"checkpoint_long_task", nil, true, "长任务状态机：纯服务端状态"},
 	{"long_task_control", nil, true, "长任务状态机：纯服务端状态"},
@@ -113,11 +106,37 @@ var serverFallbackMatrix = []serverFallbackRow{
 	{"save_image", nil, false, "executor=any：图片写端侧工作区"},
 	{"read_image_meta", nil, false, "executor=any：读端侧工作区图片"},
 
-	// ---------- 第 5 类：假设性拒绝用例（当前无此类真实工具，代码必须拦住未来） ----------
+	// ---------- 第 6 类：browser 6 个（executor=any + fallback_to_server=true）----------
+	// 2026-12 方案 A：执行面下沉端侧（网络出口在用户机器，能访问内网），
+	// 但保留「端侧未安装时回落服务端」的通道 —— 两端语义等价，只是出口不同。
+	//
+	// 🚨 与第 4 类（fs 等 any 工具）的**本质区别**：
+	//   这一类允许回落，因为服务端跑同样返回同形状结果；
+	//   fs 类不允许回落，因为服务端跑读的是**服务器磁盘**（语义不等价）。
+	//   「是否语义等价」无法由 requires 或 executor 推断，必须由工具显式声明
+	//   Spec.FallbackToServer（见 server_fallback.go 的步骤 4 说明）。
+	{"browser_text", []string{"chromium"}, true,
+		"executor=any + fallback_to_server：端侧优先，未装则回落服务端（语义等价）"},
+	{"browser_probe", []string{"chromium"}, true,
+		"executor=any + fallback_to_server：端侧优先，未装则回落服务端（语义等价）"},
+	{"browser_click", []string{"chromium"}, true,
+		"executor=any + fallback_to_server：端侧优先，未装则回落服务端（语义等价）"},
+	{"browser_type", []string{"chromium"}, true,
+		"executor=any + fallback_to_server：端侧优先，未装则回落服务端（语义等价）"},
+	{"browser_scroll", []string{"chromium"}, true,
+		"executor=any + fallback_to_server：端侧优先，未装则回落服务端（语义等价）"},
+	{"browser_screenshot", []string{"chromium"}, true,
+		"executor=any + fallback_to_server：端侧优先，未装则回落服务端（语义等价）"},
+
+	// ---------- 第 7 类：假设性拒绝用例（当前无此类真实工具）----------
 	{"hypothetical_server_process_tool", []string{"process"}, false,
 		"假设：server + requires=process ⇒ 端侧才有子进程，回落即在错误机器上执行"},
 	{"hypothetical_server_llm_process_tool", []string{"llm", "process", "net"}, false,
 		"假设：混合 requires 只要含 process 就拒绝，不能被无害依赖掩盖"},
+	{"hypothetical_any_process_with_fallback", []string{"process"}, false,
+		"假设：any + fallback_to_server=true 但 requires=process ⇒ 仍然拒绝"},
+	{"hypothetical_any_without_fallback", nil, false,
+		"假设：any 未声明 fallback_to_server ⇒ 拒绝（fs 类的正确形态）"},
 }
 
 // TestServerFallbackMatrix 逐行断言矩阵（表格驱动，逐个列名而非循环生成）。
@@ -132,8 +151,12 @@ func TestServerFallbackMatrix(t *testing.T) {
 			}
 			// any 类工具的真实形态是 executor=any；矩阵里对它们的断言是
 			// 「即便按 server 形态也不会被误放行」——不对，必须按真实形态构造。
-			if !row.want && isAnyClassTool(row.name) {
+			if isAnyClassTool(row.name) || isFallbackAnyClassTool(row.name) {
 				spec.Executor = toolapi.ExecutorAny
+			}
+			// fallback_to_server 声明必须按真实形态构造，否则测的是一条不存在的契约。
+			if isFallbackAnyClassTool(row.name) || isHypotheticalFallbackTool(row.name) {
+				spec.FallbackToServer = true
 			}
 			if got := canFallbackToServer(spec); got != row.want {
 				t.Fatalf("工具 %s 回落判定漂移：want=%v got=%v（理由：%s）",
@@ -143,7 +166,7 @@ func TestServerFallbackMatrix(t *testing.T) {
 	}
 }
 
-// isAnyClassTool 标记矩阵中「真实形态是 executor=any」的工具名。
+// isAnyClassTool 标记矩阵中「真实形态是 executor=any 且不允许回落」的工具名。
 //
 // 单独一个集合而不是在表格里加字段，是为了让表格保持「name / requires / want」
 // 三元组的最小可读形态；这份名单与 manifest 的 executor=any 声明一一对应
@@ -151,10 +174,32 @@ func TestServerFallbackMatrix(t *testing.T) {
 func isAnyClassTool(name string) bool {
 	switch name {
 	case "read_file", "list_dir", "write_file", "edit_file", "glob", "grep", "file_outline",
-		"run_command", "save_image", "read_image_meta":
+		"run_command", "save_image", "read_image_meta", "hypothetical_any_process_with_fallback",
+		"hypothetical_any_without_fallback":
 		return true
 	}
 	return false
+}
+
+// isFallbackAnyClassTool 标记「executor=any + fallback_to_server=true」的真实工具。
+//
+// 与 [isAnyClassTool] 分开而非合并：两者的回落判定**相反**，混在一个集合里
+// 迟早有人把 browser 搬进上面那个 switch，然后所有断言静默失效。
+func isFallbackAnyClassTool(name string) bool {
+	switch name {
+	case "browser_text", "browser_probe", "browser_click",
+		"browser_type", "browser_scroll", "browser_screenshot":
+		return true
+	}
+	return false
+}
+
+// isHypotheticalFallbackTool 假设性用例中「声明了 fallback 但应被拒绝」的那条。
+//
+// 它验证的是判定顺序：requires 含 process 时，即便声明了 fallback 也必须拒绝
+// （端侧独占资源在服务端根本跑不了，回落是无意义的错误执行面）。
+func isHypotheticalFallbackTool(name string) bool {
+	return name == "hypothetical_any_process_with_fallback"
 }
 
 // TestServerFallbackMatrixCoverage 覆盖度自检：计数与目标分布必须与实施文档一致。
@@ -164,8 +209,11 @@ func isAnyClassTool(name string) bool {
 // 这就是「新增工具必须回来评估」的物理提醒。
 func TestServerFallbackMatrixCoverage(t *testing.T) {
 	const (
-		wantAllow = 39 // executor=server 的真实内置工具
-		wantDeny  = 12 // 10 个 any 类 + 2 个假设性拒绝
+		// 放行 39 = 33 个 executor=server 真实内置工具 + browser 6 个
+		// （browser 已从 server 迁到 any + fallback_to_server，放行总数不变）
+		wantAllow = 39
+		// 拒绝 14 = 10 个 any 类（不允许回落）+ 4 个假设性拒绝
+		wantDeny  = 14
 		wantTotal = wantAllow + wantDeny
 	)
 	var allow, deny int

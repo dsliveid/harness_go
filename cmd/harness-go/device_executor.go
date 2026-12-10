@@ -63,20 +63,27 @@ func (e *deviceTaskExecutor) Execute(ctx context.Context, task tools.DeviceTask)
 		if errors.Is(err, device.ErrTaskInFlight) {
 			return tools.DeviceTaskResult{}, tools.ErrDeviceTaskInFlight
 		}
-		// 🚨 P3-3 派发闸门：设备在线但**没装该工具** —— 这是「不可重试的明确失败」，
-		// 必须返回 err == nil 的显式失败结果（Degraded=false），绝不能翻译成
-		// tools.ErrDeviceUnavailable / Degraded=true：
-		//   - Degraded=true 会让 tools 域静默降级到**服务端本地执行**（在错误的机器上跑）；
-		//   - ErrDeviceUnavailable 同样触发静默降级（同上）。
-		// 这里返回 Status=error 的结果，tools 域会把它当成真实工具失败上报，
-		// 模型据此知道「换机/重试都没用」，不再反复调用。
+		// 🚨 P3-3 派发闸门：设备在线但**没装该工具**——这是「执行面明确拒绝」，
+		// 不是「端侧不可用」，两者绝不能混为一谈。
+		//
+		// 翻译成 ToolNotInstalled=true（Degraded=false），由 tools 域按工具契约裁决：
+		//   · 声明了 fallback_to_server（browser 6 个）→ 回落服务端并标注执行面；
+		//   · 未声明（fs / run_command 等）→ 显式失败（模型据此知道换机/重试无用）。
+		//
+		// 为什么不能直接在这里翻译成 ErrDeviceUnavailable / Degraded=true：
+		// 那会让 tools 域**静默降级到服务端本地**，即 read_file 在设备空间里
+		// 读服务器磁盘 —— 在错误的机器上执行（本文件顶部铁律）。
+		//
+		// 也不能在这里就地决定回落：cmd 层不知道工具的 Spec 契约（是否允许回落），
+		// 裁决权必须在 internal/tools 的 canFallbackToServer（单一真源）。
 		if errors.Is(err, device.ErrToolNotInstalled) {
 			return tools.DeviceTaskResult{
-				DeviceID:    res.DeviceID,
-				Status:      model.ToolError,
-				Error:       res.Error,
-				SourceTrust: model.TrustUntrusted,
-				Degraded:    false,
+				DeviceID:         res.DeviceID,
+				Status:           model.ToolError,
+				Error:            res.Error,
+				SourceTrust:      model.TrustUntrusted,
+				Degraded:         false,
+				ToolNotInstalled: true,
 			}, nil
 		}
 		// 无可用设备 / 写帧失败 → 统一翻译成 tools 域「端侧不可用」（静默降级信号）

@@ -66,6 +66,16 @@ type DeviceTaskResult struct {
 	SourceTrust model.TrustLevel
 	// Degraded 端侧不可用，调用方应**静默降级**本地执行（不变量 5）。
 	Degraded bool
+	// ToolNotInstalled 端侧**明确报告没装该工具**（P3-3 派发闸门，2026-12）。
+	//
+	// 🚨 与 Degraded 语义**相反**，绝不可混用：
+	//   - Degraded=true  = 端侧不可用（离线/写帧失败）→ 静默降级是安全的；
+	//   - ToolNotInstalled=true = 端侧在线且**已明确拒绝**（设备就是没有该能力）。
+	//     此时是否降级绝不能由本包决定，必须看工具契约：
+	//       · `FallbackToServer` 声明为真（browser 类，两端语义等价）→ 允许回落服务端；
+	//       · 否则（fs / run_command 类，两端语义不等价）→ 显式失败，绝不回落。
+	//     若一律按 Degraded 处理，read_file 会在设备空间里静默读服务器磁盘。
+	ToolNotInstalled bool
 	// Timeout deadline 到期导致失败（**不降级**：端侧可能已产生副作用）。
 	Timeout bool
 }
@@ -227,8 +237,8 @@ func (r *Runner) tryDevice(ctx context.Context, spec toolapi.Spec, req agent.Too
 
 // runOnDevice 在**指定设备**上执行工具，不可用即显式失败（D7 执行面归属铁律）。
 //
-// 与上面的「自动挑选」路径的关键差异：这里永不返回 ok=false，
-// 因为返回 false 会让调用方降级到服务端本地执行，那是错误执行面。
+// 与「自动挑选」路径的**唯一**差异在 ToolNotInstalled 分支（2026-12 新增，见下）；
+// 其余失败一律显式失败，绝不返回 ok=false。
 func (r *Runner) runOnDevice(ctx context.Context, spec toolapi.Spec, req agent.ToolRunRequest, deviceID string) (
 	agent.ToolRunResult, bool,
 ) {
@@ -248,6 +258,23 @@ func (r *Runner) runOnDevice(ctx context.Context, spec toolapi.Spec, req agent.T
 		return failure(model.ToolError, "任务已在设备 "+deviceID+" 上执行中，未重复派发"), true
 	case ctx.Err() != nil:
 		return failureForCtx(ctx), true
+	case res.ToolNotInstalled:
+		// 🚨 唯一的「可以回落」出口（2026-12，勿轻易扩张）。
+		//
+		// 端侧**在线且明确报告没装该工具**，与「端侧不可用」是两件事：
+		//   · 声明了 FallbackToServer（browser 6 个，两端语义等价）⇒ 回落服务端，
+		//     否则升级期的旧端侧会直接失去原本可用的功能（功能回归）；
+		//   · 未声明（fs / run_command 等，两端语义不等价）⇒ 落到下面的显式失败，
+		//     绝不能回落（那会在错误的机器上读文件或产生副作用）。
+		//
+		// 返回 ok=false 让 Run 走 runLocal（保持「本地执行只有一个入口」）。
+		// 回落的执行面必须留痕：用户排障时要能看出「这次跑在服务端，不是你的机器」。
+		if canFallbackToServer(spec) {
+			r.logFallbackToServer(spec.Name, deviceID)
+			return agent.ToolRunResult{}, false
+		}
+		return deviceFailure(deviceID, "设备 "+deviceID+" 未安装工具 "+
+			orDefault(spec.Name, req.ToolName)+"（该工具不支持回落到服务端执行）"), true
 	case err != nil || res.Degraded:
 		// 🚨 不降级：这是执行面归属的硬边界，必须让模型与用户都看到失败。
 		reason := orDefault(res.Error, "设备不可用")

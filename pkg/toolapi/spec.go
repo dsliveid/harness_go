@@ -144,6 +144,31 @@ type Spec struct {
 	Risk         Risk            `json:"risk"`
 	Requires     []string        `json:"requires,omitempty"` // 运行期依赖（如 chromium、git）
 	Version      string          `json:"version,omitempty"`
+	// FallbackToServer 端侧未安装该工具时，是否允许回落服务端本地执行（2026-12）。
+	//
+	// ## 只对 executor ∈ {device, any} 有意义，且默认 false（禁止回落）
+	//
+	// 默认值必须是 false：`ExecutorAny` 的语义是「任一端可执行」，但对 fs 这类工具
+	// **两端执行不等价** —— 端侧跑读的是用户机器，服务端跑读的是服务器磁盘。
+	// 无条件允许回落等于让 `read_file` 在设备空间静默读服务器文件，是
+	// docs/工具执行面与跨端能力分层决策.md §5.3 明令消灭的失败方向。
+	//
+	// ## 什么工具可以声明 true
+	//
+	// 判据是「两端执行**语义等价**，只有资源位置不同」：
+	//   - browser 6 个：端侧跑网络出口在用户机器（能访问内网），服务端跑出口在服务器。
+	//     抓同样的 URL、返回同样形状的文本/截图，语义等价，只是可达范围不同 ⇒ true。
+	//     代价是回落时内网目标可能不可达，故回落结果必须带可归因提示（见 internal/tools）。
+	//
+	// 反例（绝不可声明 true）：read_file / write_file / glob / grep / run_command ——
+	// 它们回落会在**错误的机器**上产生真实的读取或磁盘副作用。
+	//
+	// ## 与 Requires 的关系
+	//
+	// 两者正交且同时生效：本字段回答「允许不许回落」，Requires 回答「回落/执行得通吗」。
+	// 即声明了 true 但 requires 含端侧独占资源（process）时，仍然不回落
+	// （端侧才有子进程，服务端跑不了，回落是无意义的错误执行面）。
+	FallbackToServer bool `json:"fallback_to_server,omitempty"`
 }
 
 // Normalized 返回补齐默认值后的规格副本（不修改接收者）。
