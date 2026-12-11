@@ -1,5 +1,6 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useCallback } from 'react'
 import { createPortal } from 'react-dom'
+import { shouldCloseMenuOnScroll } from './menuScrollGuard'
 import {
   Plus, ChevronDown, ChevronRight, Pin, Folder,
   MoreHorizontal, MessageSquare, Sliders, Settings, Pencil,
@@ -491,7 +492,7 @@ function Menu({ items, onClose }: { items: MenuItem[]; onClose: () => void }) {
   //      后续兄弟行的独立阴影/位移压住，视觉上就是「被遮住半截」。
   //   → 与 WorkspaceSwitcher（侧栏工作空间下拉）同口径：菜单渲染到 body 并由视口 rect 夹取，
   //     永不参与容器裁剪与层级竞争；下方空间不足时自动向上翻转，避免出视口。
-  useEffect(() => {
+  const measure = useCallback(() => {
     const r = anchor.current?.parentElement?.getBoundingClientRect()
     if (!r) return
     const width = 144 // w-36
@@ -504,22 +505,44 @@ function Menu({ items, onClose }: { items: MenuItem[]; onClose: () => void }) {
     setPos({ top, left })
   }, [items.length])
 
+  useEffect(() => { measure() }, [measure])
+
+  // onClose 是父组件每次渲染都新建的函数（`closeMenu` 无 memo）；用 ref 取最新值，
+  // 监听器只挂一次即可，避免每次父渲染都解绑/重绑 window 监听（顺带消除一次多余重渲染风险）。
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
   useEffect(() => {
     const handleDown = (e: MouseEvent) => {
       const t = e.target as HTMLElement
       // 「⋯」开关按钮自身不做外部关闭：否则 mousedown 先关、click 又开，导致二次点击关不掉
       if (t.closest?.('[data-menu-toggle]')) return
-      if (popRef.current && !popRef.current.contains(t)) onClose()
+      if (popRef.current && !popRef.current.contains(t)) onCloseRef.current()
     }
-    // 滚动会让 portal 菜单与所在行脱位（fixed 不随祖先滚动）→ 直接关闭，不留悬空菜单
-    const handleScroll = () => onClose()
+    /**
+     * 🚨 滚动只在「菜单会脱位」时才关闭（不再无条件 onClose）。
+     *
+     * 旧实现是 `window.addEventListener('scroll', () => onClose(), true)`：
+     * scroll 不冒泡但会在捕获阶段经过 window，这句等价于「页面上任何元素滚动 →
+     * 关闭左侧下拉菜单」。用户实际反馈的缺陷正由此产生 —— **对话区流式刷新
+     * （自动贴底 `scrollTop = scrollHeight`）时，左侧已打开的下拉菜单凭空消失**。
+     * 而对话区滚动并不会移动侧栏里那一行，菜单坐标依然正确，没有关闭的理由。
+     * 判定收紧见 menuScrollGuard.ts（页面级滚动 / 锚点祖先滚动才关闭）。
+     */
+    const handleScroll = (e: Event) => {
+      if (shouldCloseMenuOnScroll(e.target, anchor.current)) onCloseRef.current()
+    }
+    // 视口尺寸变化不会让菜单脱位，只是坐标过期 → 重算位置，绝不关闭
+    const handleResize = () => measure()
     window.addEventListener('mousedown', handleDown)
     window.addEventListener('scroll', handleScroll, true)
+    window.addEventListener('resize', handleResize)
     return () => {
       window.removeEventListener('mousedown', handleDown)
       window.removeEventListener('scroll', handleScroll, true)
+      window.removeEventListener('resize', handleResize)
     }
-  }, [onClose])
+  }, [measure])
 
   return (
     <>
