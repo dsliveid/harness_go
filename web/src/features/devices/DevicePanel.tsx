@@ -5,6 +5,7 @@ import { useSessions } from '../../stores/sessionStore'
 import { useUI } from '../../stores/uiStore'
 import { Badge, Button, Empty, Modal, cn, inputCls } from '../../components/ui'
 import type { DeviceDTO, DeviceKind } from '../../lib/apiTypes'
+import { copyText } from '../../lib/clipboard'
 
 /** 配对码状态轮询间隔：码是瞬时失效的，3s 内足以让「已被使用」及时上屏。 */
 const PAIR_STATUS_POLL_MS = 3000
@@ -208,12 +209,10 @@ function PairCodeCard() {
 
   const copy = async () => {
     if (!pairCode) return
-    try {
-      await navigator.clipboard.writeText(pairCode.code)
-      toast('success', '配对码已复制')
-    } catch {
-      toast('info', `配对码：${pairCode.code}`)
-    }
+    // 走统一入口：非安全上下文下 navigator.clipboard 不存在，旧写法会抛错
+    const ok = await copyText(pairCode.code)
+    if (ok) toast('success', '配对码已复制')
+    else toast('info', `配对码：${pairCode.code}`)
   }
 
   return (

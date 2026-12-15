@@ -1,17 +1,16 @@
 import { useState } from 'react'
 import { Copy, Check, Terminal } from 'lucide-react'
 import { cn } from './ui'
+import { copyText } from '../lib/clipboard'
 
 export function CodeBlock({ code, lang, className }: { code: string; lang?: string; className?: string }) {
   const [copied, setCopied] = useState(false)
+  // 走统一入口：非安全上下文（http://局域网IP）下 navigator.clipboard 不存在，
+  // 旧写法 `await navigator.clipboard.writeText()` 会直接抛错 → 永远复制不了。
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(code)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1400)
-    } catch {
-      setCopied(false)
-    }
+    const ok = await copyText(code)
+    setCopied(ok)
+    if (ok) setTimeout(() => setCopied(false), 1400)
   }
   return (
     <div className={cn('relative group rounded-xl border border-edge bg-[#090d14] overflow-hidden my-2', className)}>

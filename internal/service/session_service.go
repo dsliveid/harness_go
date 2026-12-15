@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"harness-go/internal/apperr"
@@ -246,13 +247,23 @@ func (s *SessionService) SetAccessMode(ctx context.Context, id, mode string) err
 	return wrapStoreErr(s.main.Sessions().UpdateAccessMode(ctx, id, m), apperr.CodeSessionNotFound, "会话不存在")
 }
 
-// Delete 删除会话：主库软删 → 删会话目录（失败留孤儿，由启动清理）。
+// Delete 删除会话：主库软删 → 删会话目录（失败只留痕，不改变删除结论）。
+//
+// 🚨 目录清理失败**绝不向上返回 error**（2026-12 实测缺陷）：
+// 会话行此时已软删成功，列表里已经看不见了。若这里把 os.RemoveAll 的失败
+// （Windows 上最常见的两个原因：DB 句柄未释放、被杀毒/索引器占用）包装成
+// 500 抛给前端，就变成「界面已消失 + 服务端报错」的自相矛盾观感：
+// 前端乐观删掉了会话，同时弹出「会话已删除」与「删除会话失败」两条互斥提示。
+// 语义上删除早已完成，目录孤儿本就是可自愈的（启动清理兜底），
+// 与 workspace_service.go 的级联删除口径保持一致（那里也是失败不回报）。
 func (s *SessionService) Delete(ctx context.Context, id string) error {
 	if err := s.main.Sessions().SoftDelete(ctx, id); err != nil {
 		return wrapStoreErr(err, apperr.CodeSessionNotFound, "会话不存在")
 	}
 	if err := s.sessions.DeleteSessionDir(id); err != nil {
-		return fmt.Errorf("service: 会话行已删除，但目录清理失败（孤儿待启动清理）: %w", err)
+		// 留痕但不阻断：孤儿目录由启动清理兜底。
+		slog.WarnContext(ctx, "会话行已删除，但目录清理失败（孤儿待启动清理）",
+			"session_id", id, "err", err)
 	}
 	if s.onDeleted != nil {
 		s.onDeleted(ctx, id)

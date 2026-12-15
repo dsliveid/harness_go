@@ -4,6 +4,7 @@ import type { PlanMode, SOPCatalog, SOPCore, SOPItem } from '../../lib/apiTypes'
 import { Badge, Button, Switch } from '../../components/ui'
 import { cn } from '../../components/ui'
 import { ShieldCheck, RotateCcw, Copy, Check, Layers } from 'lucide-react'
+import { copyText } from '../../lib/clipboard'
 
 type Mode = 'builtin' | 'custom'
 
@@ -308,11 +309,12 @@ export function SopPanel() {
   }
 
   const copyAll = async () => {
-    try {
-      await navigator.clipboard.writeText(mode === 'custom' ? draft : core.builtin_content)
+    // 走统一入口（现代 API → execCommand 降级）
+    const ok = await copyText(mode === 'custom' ? draft : core.builtin_content)
+    if (ok) {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
-    } catch {
+    } else {
       setMsg({ tone: 'err', text: '复制失败，请手动选择文本复制' })
     }
   }

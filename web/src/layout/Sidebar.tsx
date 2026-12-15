@@ -15,6 +15,7 @@ import { ProjectModal } from '../features/projects/ProjectModal'
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher'
 import { projectDirHost, canCreateProjectIn } from '../lib/workspaceHost'
 import { canCreateProject } from '../lib/mobileCapabilities'
+import { copyText } from '../lib/clipboard'
 
 interface MenuItem {
   label: string
@@ -89,11 +90,18 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 
   // ---------------- 菜单 / 弹窗构造 ----------------
   // 复制服务会话 ID：与桌面端「复制会话 ID」对齐（排查问题时把 ID 给到服务端日志/制品）。
+  // 🚨 必须走 copyText 统一入口（2026-12 缺陷「点击没反应」）：
+  //    旧写法 `navigator.clipboard?.writeText(id).then(...)` 在非安全上下文
+  //    （`http://<局域网IP>:端口`，本项目常态）下 `navigator.clipboard` 为 undefined，
+  //    可选链把整条链短路成 undefined —— .then 永不执行、也不抛错，
+  //    于是成功与失败提示都不会出现，用户看到的就是「点了没反应」。
+  //    现改为「现代 API → execCommand 降级 → 仍失败则明文告知」三段式，绝不静默。
   const copySessionId = (id: string) => {
-    navigator.clipboard?.writeText(id).then(
-      () => toast('success', `已复制服务会话 ID：${id}`),
-      () => toast('warn', `复制失败，服务会话 ID：${id}`),
-    )
+    void copyText(id).then((ok) => {
+      if (ok) toast('success', `已复制服务会话 ID：${id}`)
+      // 兜底：复制不通时把 ID 明文给出，用户仍可手动选择复制（总比无反应强）
+      else toast('warn', `复制失败，请手动复制服务会话 ID：${id}`)
+    })
   }
 
   const sessionMenu = (s: { id: string; title: string; projectId?: string }): MenuItem[] => [
@@ -121,7 +129,9 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       label: '删除',
       icon: <Trash2 size={12} className="text-err" />,
       danger: true,
-      onClick: () => { remove(s.id); toast('success', '会话已删除') },
+      // 🚨 不在这里弹成功：成功/失败提示统一由 sessionStore.remove 按结果各弹一次。
+      // 此处再无条件 toast('success') 会在请求失败时叠出「已删除 + 删除失败」双提示。
+      onClick: () => { remove(s.id) },
     },
   ]
 
@@ -150,7 +160,16 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       label: '移除项目',
       icon: <Trash2 size={12} className="text-err" />,
       danger: true,
-      onClick: () => { removeProject(p.id); toast('success', '项目已移除，其下会话已移回「纯对话」') },
+      // 🚨 必须等落库成功再提示（2026-12 实测缺陷）：removeProject 现在会真的
+      // 发 DELETE /projects/{id}。旧写法无条件 toast('success') 会在服务端拒绝时
+      // 叠出双提示；而它此前压根没调服务端 → 刷新后项目又出现。
+      onClick: () => {
+        void removeProject(p.id)
+          .then(() => toast('success', '项目已移除，其下会话已移回「纯对话」'))
+          .catch(() => {
+            /* 失败提示已由 sessionStore.removeProject 统一给出，此处不重复 */
+          })
+      },
     },
   ]
 

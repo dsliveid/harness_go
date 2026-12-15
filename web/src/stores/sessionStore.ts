@@ -152,6 +152,20 @@ function patchProject(
 }
 
 /**
+ * 「服务端已不存在」判定（DELETE 幂等化用）。
+ *
+ * 删除类请求的语义是「让这个东西消失」。若服务端已经 404（别端删掉了、
+ * 或那条记录只存在于本地 localStorage 从未落库），说明删除意图**已经达成**，
+ * 必须按成功处理 —— 否则本地这条幽灵永远删不掉：每次点都弹错，
+ * 刷新后被服务端快照又带回来，用户只会认为「删除有 bug」。
+ *
+ * ⚠️ 只对 DELETE 类动作这么判，绝不要推广到读/写请求（那会把真失败掩盖成成功）。
+ */
+function isNotFoundErr(err: unknown): boolean {
+  return (err as { status?: number })?.status === 404
+}
+
+/**
  * 是否为「本地乐观壳」的临时 id。
  *
  * create() 用 `s-<Date.now()>` 先行插入本地列表，等服务端返回真实 id 后替换。
@@ -311,7 +325,13 @@ interface SessionState {
    */
   createProject: (name: string, path: string) => Promise<string>
   renameProject: (id: string, name: string) => void
-  removeProject: (id: string) => void
+  /**
+   * 移除项目（DELETE /projects/{id}）。
+   *
+   * @returns 成功时 resolve（本地列表已更新）；失败由本方法统一提示错误并 reject，
+   *          调用方必须先 await 成功后才 toast「已移除」，否则会出现双提示。
+   */
+  removeProject: (id: string) => Promise<void>
   toggleProjectPin: (id: string) => void
   setProjectConstraints: (id: string, constraints: string) => void
   setProjectPlanMode: (id: string, planMode: PlanMode) => void
@@ -863,6 +883,16 @@ export const useSessions = create<SessionState>((set, get) => ({
       /* 标题是体验项：拉取失败保持本地值，等下次 load() 对齐 */
     }
   },
+  // 删除会话。
+  //
+  // 🚨 提示口径（2026-12 实测缺陷）：成功与失败**只能由本函数各弹一次**，
+  // 调用方（Sidebar 菜单）绝不能再无条件 toast('success')。
+  // 旧写法是 `remove(s.id); toast('success','会话已删除')` + 本函数 catch 里再
+  // toast('error','删除会话失败') —— 请求一失败就是「成功 + 失败」双 toast，
+  // 用户看到互相矛盾的两条信息，而会话其实已经（乐观地）从列表消失。
+  //
+  // 这里保留乐观删除（列表即时消失，体验不变），但把提示收敛到结果分支：
+  // 成功弹一次成功，失败弹一次失败并把服务端文案透传出去（便于定位）。
   remove: (id) => {
     // 删的若是一条还没落地的乐观壳，必须出队：否则后续别端新建的会话来临时，
     // 会被这个已不存在的壳错误认领（表现为「别端新建的对话不出现」）。
@@ -876,7 +906,24 @@ export const useSessions = create<SessionState>((set, get) => ({
     })
     // 删的是当前会话 → token 水位跟着切到新的当前会话
     if (get().currentId !== id) syncUsage(get().currentId)
-    void api.deleteSession(id).catch(() => useUI.getState().toast('error', '删除会话失败'))
+    void api
+      .deleteSession(id)
+      .then(() => {
+        useUI.getState().toast('success', '会话已删除')
+      })
+      .catch((err) => {
+        // 服务端已无此会话（别端删过 / 从未落库的本地壳）→ 删除意图已达成，按成功处理。
+        if (isNotFoundErr(err)) {
+          useUI.getState().toast('success', '会话已删除')
+          return
+        }
+        // 透传服务端文案：泛化的「删除会话失败」会让用户反复重试一个必然失败的请求。
+        const msg = (err as { message?: string })?.message?.trim()
+        useUI.getState().toast('error', msg ? `删除会话失败：${msg}` : '删除会话失败')
+        // 失败时把会话补回列表：否则界面显示已删、服务端还在，
+        // 刷新后又冒出来 —— 与「移除项目刷新复活」同一类假成功。
+        void get().load()
+      })
   },
   archive: (id) => {
     set((s) => ({
@@ -963,17 +1010,42 @@ export const useSessions = create<SessionState>((set, get) => ({
     set((s) => ({ projects: s.projects.map((p) => (p.id === id ? { ...p, name: name.trim() || p.name } : p)) }))
     persistScope(get())
   },
-  // 移除项目：其下会话移回「纯对话」顶层，不删除会话（与桌面端一致）
+  // 移除项目：其下会话移回「纯对话」顶层，不删除会话（与桌面端一致）。
+  //
+  // 🚨 必须先落服务端（2026-12 实测缺陷）：旧实现只改本地 state + localStorage，
+  // 从未调用 api.deleteProject → 服务端 projects 行仍在，而 loadProjects 以
+  // 服务端为权威源**整段替换**项目列表，于是「移除后刷新又出现」。
+  // 现在与 setProjectDefaultAccessMode / patchProject 同口径：先删服务端，
+  // 成功后再提交本地状态；失败弹错误并 reject（调用方据此不弹成功）。
+  //
+  // 服务端 DeleteProjectCascade 会在事务内把该项目的会话 project_id 归零，
+  // 所以删除成功后本地也必须同步解除归属 —— 两侧口径一致，不会出现
+  // 「界面还在项目里、服务端已经解绑」的漂移。
   removeProject: (id) => {
-    set((s) => ({
-      projects: s.projects.filter((p) => p.id !== id),
-      sessions: s.sessions.map((x) => (x.projectId === id ? { ...x, projectId: undefined } : x)),
-    }))
-    // 同步清掉这些会话在本地记住的项目归属，否则下次 load 又会按旧 override 挂回去
-    for (const s of get().sessions) {
-      if (!s.projectId) setScopeOverride(s.id, { projectId: undefined })
+    const apply = () => {
+      set((s) => ({
+        projects: s.projects.filter((p) => p.id !== id),
+        sessions: s.sessions.map((x) => (x.projectId === id ? { ...x, projectId: undefined } : x)),
+      }))
+      // 同步清掉这些会话在本地记住的项目归属，否则下次 load 又会按旧 override 挂回去
+      for (const s of get().sessions) {
+        if (!s.projectId) setScopeOverride(s.id, { projectId: undefined })
+      }
+      persistScope(get())
     }
-    persistScope(get())
+    return api
+      .deleteProject(id)
+      .then(apply)
+      .catch((err) => {
+        // 服务端已无此项目（别端删过 / 只存在本地缓存的幽灵）→ 意图已达成，按成功收口。
+        if (isNotFoundErr(err)) {
+          apply()
+          return
+        }
+        const msg = (err as { message?: string })?.message?.trim()
+        useUI.getState().toast('error', msg ? `移除项目失败：${msg}` : '移除项目失败，请检查服务状态')
+        throw err
+      })
   },
   toggleProjectPin: (id) => {
     set((s) => ({ projects: s.projects.map((p) => (p.id === id ? { ...p, pinned: !p.pinned } : p)) }))

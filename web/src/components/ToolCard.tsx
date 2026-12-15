@@ -10,6 +10,7 @@ import { DiffView } from './DiffView'
 import { useUI } from '../stores/uiStore'
 import { useWorkspace } from '../stores/workspaceStore'
 import { buildCommandLine, commandDir, commandTimeout, isCommandTool } from '../lib/commandLine'
+import { copyText } from '../lib/clipboard'
 
 const RISK: Record<string, { tone: 'gray' | 'blue' | 'yellow' | 'red'; text: string }> = {
   readonly: { tone: 'gray', text: '只读' },
@@ -70,14 +71,11 @@ export function ToolCard({ call, onRevertHunk }: { call: ToolCall; onRevertHunk?
   )
   const [cmdCopied, setCmdCopied] = useState(false)
   const copyCmd = async () => {
-    try {
-      await navigator.clipboard.writeText(cmdLine)
-      setCmdCopied(true)
-      setTimeout(() => setCmdCopied(false), 1400)
-    } catch {
-      setCmdCopied(false)
-      toast('error', '复制失败：浏览器未授予剪贴板权限，请手动选中命令行复制')
-    }
+    // 走统一入口（现代 API → execCommand 降级），非安全上下文下也能复制
+    const ok = await copyText(cmdLine)
+    setCmdCopied(ok)
+    if (ok) setTimeout(() => setCmdCopied(false), 1400)
+    else toast('error', '复制失败：浏览器未授予剪贴板权限，请手动选中命令行复制')
   }
   const hasBody = Boolean(call.result || call.liveOutput || call.diff || Object.keys(call.args || {}).length)
   // 实时输出容器：新 chunk 到达时自动滚底（用户手动上翻查看历史时不被强制拉回）

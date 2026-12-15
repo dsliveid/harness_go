@@ -12,6 +12,7 @@ import { ReasoningCard } from './ReasoningCard'
 import { formatDuration, RunProgressInline, useLiveElapsed, type RunPhase } from './LiveProgress'
 import { ATT_CHIP_CLS, ATT_THUMB_BOX_CLS, ATT_THUMB_CLS, isImageAttachment } from './attachmentChip'
 import { api } from '../../lib/api'
+import { copyText as copyToClipboard } from '../../lib/clipboard'
 import type { Attachment, Message } from '../../types'
 
 interface TurnGroup {
@@ -915,10 +916,13 @@ function TurnFooterBar({ turn, streaming, actions, showCopy, turnStartedAt }: {
           className={itemCls}
           title="复制回复正文"
           onClick={() => {
-            navigator.clipboard?.writeText(copyText).then(
-              () => { setCopied(true); setTimeout(() => setCopied(false), 1500); toast('success', '已复制到剪贴板') },
-              () => toast('warn', '复制失败'),
-            )
+            // 统一入口：非安全上下文下 navigator.clipboard 不存在，
+            // 旧写法 `navigator.clipboard?.writeText(...).then(...)` 会被可选链静默短路
+            // → 点了没有任何反应（既不复制也不报错）。
+            void copyToClipboard(copyText).then((ok) => {
+              if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1500); toast('success', '已复制到剪贴板') }
+              else toast('warn', '复制失败，请手动选中文本复制')
+            })
           }}
         >
           {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}

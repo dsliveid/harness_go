@@ -7,6 +7,7 @@ import {
   PROVIDER_KEY_MASK, useSettings, type AppSettings, type CapSlot,
 } from '../../stores/settingsStore'
 import { api } from '../../lib/api'
+import { copyText } from '../../lib/clipboard'
 import { Badge, Button, Field, Switch, inputCls } from '../../components/ui'
 import { cn } from '../../components/ui'
 
@@ -156,14 +157,15 @@ export function ModelSettingsSection() {
       toast('warn', '该厂商尚未配置 API Key')
       return
     }
-    try {
-      await navigator.clipboard.writeText(key)
-      setCopied((c) => ({ ...c, [p.id]: true }))
-      setTimeout(() => setCopied((c) => ({ ...c, [p.id]: false })), 1500)
-      toast('success', 'API Key 已复制到剪贴板')
-    } catch {
+    // 走统一入口（现代 API → execCommand 降级），非安全上下文下也能复制
+    const ok = await copyText(key)
+    if (!ok) {
       toast('error', '复制失败，请手动选择文本复制')
+      return
     }
+    setCopied((c) => ({ ...c, [p.id]: true }))
+    setTimeout(() => setCopied((c) => ({ ...c, [p.id]: false })), 1500)
+    toast('success', 'API Key 已复制到剪贴板')
   }
 
   const handleSelectFetched = (p: Provider, name: string) => {
