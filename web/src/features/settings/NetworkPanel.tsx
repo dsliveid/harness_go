@@ -3,6 +3,7 @@ import { useUI } from '../../stores/uiStore'
 import { useSettings } from '../../stores/settingsStore'
 import { Switch, inputCls } from '../../components/ui'
 import { cn } from '../../components/ui'
+import { api } from '../../lib/api'
 
 // 网络代理：统一正向代理开关 + 地址 + 连接测试（对齐桌面端「网络代理」）
 export function NetworkPanel() {
@@ -14,24 +15,32 @@ export function NetworkPanel() {
   if (!draft) return null
   const d = draft
 
-  const handleTest = () => {
+  // 真实探测：由服务端经该代理发起一次请求，返回真实延迟或真实错误。
+  //
+  // 旧实现是 setTimeout + Math.random() 的本地模拟，用户会把「连接正常（延迟 137ms）」
+  // 当成实测结果 —— 这是最坏的一类假成功，已废弃。
+  const handleTest = async () => {
     if (!d.proxyEnabled || testing) return
-    const target = d.proxyUrl.trim() || 'http://127.0.0.1:7890'
     setTesting(true)
     setResult(null)
-    setTimeout(() => {
-      setTesting(false)
-      // 原型模拟：socks5 或空地址给出提示，其余成功
-      const ok = !target.startsWith('socks5://') || Math.random() > 0.3
-      if (ok) {
-        const ms = 60 + Math.round(Math.random() * 240)
-        setResult({ ok: true, msg: `连接正常（延迟 ${ms}ms）` })
-        toast('success', `代理连接正常（${ms}ms）`)
+    try {
+      const res = await api.testProxy(d.proxyUrl.trim())
+      if (res.ok) {
+        setResult({ ok: true, msg: `连接正常（经代理实测 ${res.latency_ms}ms）` })
+        toast('success', `代理连接正常（${res.latency_ms}ms）`)
       } else {
-        setResult({ ok: false, msg: '连接失败：proxy refused（原型模拟）' })
+        const msg = res.error || '代理不可用（未返回具体原因）'
+        setResult({ ok: false, msg: `连接失败：${msg}` })
         toast('error', '代理连接失败')
       }
-    }, 600)
+    } catch (e) {
+      // 请求本身失败（服务未起 / 无权限）与「代理不通」是两回事，文案必须区分。
+      const msg = e instanceof Error ? e.message : String(e)
+      setResult({ ok: false, msg: `测试请求失败：${msg}` })
+      toast('error', '代理测试请求失败')
+    } finally {
+      setTesting(false)
+    }
   }
 
   return (
@@ -41,14 +50,8 @@ export function NetworkPanel() {
         <div className="text-[12px] text-inkdim mt-1 leading-relaxed max-w-[560px]">
           统一配置客户端网络正向代理。开启后，网页抓取工具、终端命令环境与厂商模型请求将统一经由此代理访问，解决境外网站与模型 API 受阻的问题。
         </div>
-        {/*
-          诚实边界（勿删）：下方「测试连接」按钮走的是 handleTest 里的
-          setTimeout + Math.random() 本地模拟，并未真正发起探测请求。
-          不写明的话用户会把「连接正常（延迟 137ms）」当成服务端实测结果 ——
-          这正是它必须显示提示、而不是静默降级的原因。
-        */}
-        <div className="text-[11px] text-warn mt-1 leading-relaxed max-w-[560px]">
-          ⚠️ 「测试连接」为本地模拟（随机延迟 + 随机成功/失败），并未真正发起探测请求；代理配置本身会写入服务端设置。
+        <div className="text-[11px] text-inkdim mt-1 leading-relaxed max-w-[560px]">
+          「测试连接」由服务端经该代理真实发起一次请求，返回真实往返延迟；失败时会显示具体网络错误。
         </div>
       </div>
 

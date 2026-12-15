@@ -1,4 +1,4 @@
-package webfetch
+﻿package webfetch
 
 import (
 	"context"
@@ -35,7 +35,11 @@ func TestFetchNormalHTML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := newHTTPClient().Do(req)
+	client, cErr := newHTTPClient()
+	if cErr != nil {
+		t.Fatalf("构造抓取客户端失败: %v", cErr)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("真实请求失败: %v", err)
 	}
@@ -66,7 +70,7 @@ func TestFetchNormalPlainText(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newHTTPClient().Get(srv.URL)
+	resp, err := mustClient(t).Get(srv.URL)
 	if err != nil {
 		t.Fatalf("真实请求失败: %v", err)
 	}
@@ -243,7 +247,7 @@ func TestRedirectToPrivateBlockedReal(t *testing.T) {
 	}))
 	defer a.Close()
 
-	_, err := newHTTPClient().Get(a.URL)
+	_, err := mustClient(t).Get(a.URL)
 	if err == nil {
 		t.Fatal("重定向到环回地址必须被拒绝")
 	}
@@ -363,7 +367,7 @@ func TestHTTPStatusErrorReal(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newHTTPClient().Get(srv.URL)
+	resp, err := mustClient(t).Get(srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +405,7 @@ func TestBodyOverLimitReal(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newHTTPClient().Get(srv.URL)
+	resp, err := mustClient(t).Get(srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,10 +519,20 @@ func TestExtractTextUnclosedTag(t *testing.T) {
 	}
 }
 
-// ---------- 附：客户端安全参数断言（Proxy=nil / TLS>=1.2 / 超时） ----------
+// mustClient 测试助手：构造抓取客户端，失败即终止（避免每处重复写错误处理）。
+func mustClient(t *testing.T) *http.Client {
+	t.Helper()
+	c, err := newHTTPClient()
+	if err != nil {
+		t.Fatalf("构造抓取客户端失败: %v", err)
+	}
+	return c
+}
+
+// ---------- 附：客户端安全参数断言（代理接线 / TLS>=1.2 / 超时） ----------
 
 func TestNewHTTPClientSecurityParams(t *testing.T) {
-	c := newHTTPClient()
+	c := mustClient(t)
 	if c.Timeout != fetchTimeout {
 		t.Fatalf("超时应为 %v, got %v", fetchTimeout, c.Timeout)
 	}
@@ -529,8 +543,9 @@ func TestNewHTTPClientSecurityParams(t *testing.T) {
 	if !ok || tr == nil {
 		t.Fatalf("Transport 类型异常: %T", c.Transport)
 	}
+	// 未注入代理来源时 Proxy 必须为 nil（等价于直连），保证默认行为不变。
 	if tr.Proxy != nil {
-		t.Fatal("Proxy 必须为 nil（防代理侧绕过私网拦截）")
+		t.Fatal("未注入代理来源时 Proxy 必须为 nil（等价于直连）")
 	}
 	if tr.TLSClientConfig == nil {
 		t.Fatal("必须设置 TLSClientConfig")

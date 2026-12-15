@@ -12,6 +12,7 @@ import (
 
 	"harness-go/internal/llm"
 	"harness-go/internal/model"
+	"harness-go/internal/netproxy"
 	"harness-go/internal/secret"
 	"harness-go/internal/store"
 	"harness-go/pkg/toolapi"
@@ -54,8 +55,22 @@ type ImageProviderResolver struct {
 	logger      *slog.Logger
 	envFallback toolapi.ImageProvider
 
+	// settings 读取网络代理配置（nil = 未接线，等价于直连）。
+	settings *SettingsService
+
 	mu    sync.Mutex
 	cache map[string]toolapi.ImageProvider
+	// cachedProxy 上次构造缓存时使用的代理指纹（切换即整体作废旧缓存）。
+	cachedProxy string
+}
+
+// SetSettings 后置注入设置服务（与 ProviderResolver.SetSettings 同一手法：
+// SettingsService 晚于本解析器装配，用 setter 打破顺序依赖）。
+func (r *ImageProviderResolver) SetSettings(s *SettingsService) {
+	r.mu.Lock()
+	r.settings = s
+	r.cache = make(map[string]toolapi.ImageProvider)
+	r.mu.Unlock()
 }
 
 // NewImageProviderResolver 构造图像能力解析器。
@@ -242,8 +257,22 @@ func modelHasCapability(caps []string, capability string) bool {
 // 但两者需要的字段不同（Model vs VisionModel），共用实例会把另一个槽位的模型名
 // 悄悄覆盖成默认值 —— 因此键里必须区分槽位。
 func (r *ImageProviderResolver) build(p *model.Provider, modelID string, slot imageSlot) (toolapi.ImageProvider, error) {
-	key := fmt.Sprintf("%s@%d@%s@%s", p.ID, p.UpdatedAt, slot, modelID)
+	// 代理指纹纳入缓存键：改完代理设置必须立即生效（详见 ProviderResolver.build 注释）。
+	proxyRaw := ""
+	if r.settings != nil {
+		if enabled, url := r.settings.ProxyConfig(context.Background()); enabled {
+			proxyRaw = url
+		}
+	}
+	key := fmt.Sprintf("%s@%d@%s@%s@%s", p.ID, p.UpdatedAt, slot, modelID, proxyRaw)
 	r.mu.Lock()
+	if r.cachedProxy != proxyRaw {
+		// 代理切换 ⇒ 旧 Transport 全部作废（图像调用同样要立刻改走新路由）。
+		if len(r.cache) > 0 {
+			r.cache = make(map[string]toolapi.ImageProvider)
+		}
+		r.cachedProxy = proxyRaw
+	}
 	cached, ok := r.cache[key]
 	r.mu.Unlock()
 	if ok && cached != nil {
@@ -265,10 +294,21 @@ func (r *ImageProviderResolver) build(p *model.Provider, modelID string, slot im
 		apiKey = string(plain)
 	}
 
+	client, cErr := netproxy.Client(proxyRaw, 0)
+	if cErr != nil {
+		// 代理配置无效 ⇒ 不静默直连（否则用户以为走了代理，实际裸连）。
+		if r.logger != nil {
+			r.logger.Warn("图像能力代理配置无效",
+				"provider", p.ID, "slot", string(slot), "err", cErr)
+		}
+		return r.useFallback(slot, slotHint(slot), "网络代理配置无效")
+	}
+
 	cfg := llm.OpenAIImagesConfig{
-		Name:    p.Name,
-		BaseURL: p.BaseURL,
-		APIKey:  apiKey,
+		Name:       p.Name,
+		BaseURL:    p.BaseURL,
+		APIKey:     apiKey,
+		HTTPClient: client,
 	}
 	switch slot {
 	case imageSlotGenerate:

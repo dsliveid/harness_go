@@ -2404,6 +2404,30 @@ paths:
               schema: { $ref: "#/components/schemas/SettingsMap" }
         "400":
           $ref: "#/components/responses/BadRequest"
+  /api/v1/settings/proxy/test:
+    post:
+      tags: [settings]
+      summary: 实测网络代理连通性（服务端真实发起一次经代理的请求）
+      description: |
+        探测的是「代理本身能否出网」，不是某个厂商是否可达。
+        proxy_url 留空表示使用已保存的配置。
+        旧版前端用随机数伪造延迟，此端点为真实测量的唯一来源。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                proxy_url:
+                  type: string
+                  description: 待测代理地址（可省略，缺省用已保存配置）
+      responses:
+        "200":
+          description: 探测结果（失败也返回 200，用 ok 区分，错误原因放在 error）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProxyProbeResult" }
   /api/v1/stats:
     get:
       tags: [ops]
@@ -3778,6 +3802,13 @@ components:
           type: object
           description: 键到任意 JSON 片段（白名单键见 service.settingsWhitelist）
           additionalProperties: true
+    ProxyProbeResult:
+      type: object
+      properties:
+        ok: { type: boolean, description: 代理是否可出网 }
+        latency_ms: { type: integer, format: int64, description: 往返耗时（毫秒；失败时为 0） }
+        endpoint: { type: string, description: 实际探测成功的端点（失败时缺省） }
+        error: { type: string, description: 失败原因（成功时缺省）；前端应原样展示 }
     # ===== 阶段 C 设备（HALO M5） =====
     DeviceKind:
       type: string

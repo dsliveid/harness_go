@@ -703,6 +703,8 @@ export const API_PATHS = {
   providerModels: (pid: string) => `/api/v1/providers/${pid}/models`,
   providerSecret: (pid: string) => `/api/v1/providers/${pid}/secret`,
   settings: '/api/v1/settings',
+  /** 网络代理连通性实测（服务端真实发起一次经代理的请求） */
+  settingsProxyTest: '/api/v1/settings/proxy/test',
   stats: '/api/v1/stats',
   logs: '/api/v1/logs',
   /* 日志与审计查询（保留策略 / 审计副本 / 报文回溯 / 用量聚合） */
@@ -936,6 +938,20 @@ export interface ProviderSecretResult {
 /** 通用配置：键到任意 JSON 片段（白名单键见后端 service.settingsWhitelist）。 */
 export interface SettingsResponse {
   items: Record<string, unknown>;
+}
+
+/**
+ * 代理连通性实测结果（POST /api/v1/settings/proxy/test）。
+ *
+ * 注意语义：探测的是**代理本身能否出网**，不是某个模型厂商是否可达。
+ * 失败时后端仍返回 200（用 ok 区分），error 必须原样展示给用户 ——
+ * 旧版前端用随机数伪造延迟，会让人把「假成功」当成代理已配好。
+ */
+export interface ProxyProbeResult {
+  ok: boolean;
+  latency_ms: number;
+  endpoint?: string;
+  error?: string;
 }
 
 /** 日志尾行。 */

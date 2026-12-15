@@ -11,6 +11,7 @@ import (
 
 	"harness-go/internal/apperr"
 	"harness-go/internal/config"
+	"harness-go/internal/netproxy"
 	"harness-go/internal/sop"
 	"harness-go/internal/store"
 )
@@ -40,6 +41,20 @@ const (
 // 为什么是 settings 键而不是 SOP 目录里的字段：开关属于**用户配置**（随账号/工作区走），
 // 而规则文案属于**代码真源**（随二进制升级走）。混在一起会导致「升级后被用户旧副本冻结」。
 const settingsKeyDisabledSOPs = "agent.disabled_sops"
+
+// settingsKeyProxyEnabled / settingsKeyProxyURL 网络正向代理（设置 → 网络代理）。
+//
+// 为什么必须落白名单：前端草稿里早就有 proxyEnabled / proxyUrl 两个字段，但提交链路
+// 只 PATCH 能力槽位与厂商，代理两键既不在白名单内、也从未被提交 —— 用户表现为
+// 「点应用保存、刷新页面后设置全没了」（旧缺陷，勿回退）。
+//
+// 诚实边界：本键当前只做**配置持久化**，运行时消费方与界面开关的生效语义尚未接入
+// （webfetch 显式 `Proxy: nil` 以防代理侧绕过私网拦截，见 plugins/webfetch/webfetch.go）。
+// 因此不要在前端把它描述成「已对模型请求与网页抓取生效」。
+const (
+	settingsKeyProxyEnabled = "network.proxy_enabled"
+	settingsKeyProxyURL     = "network.proxy_url"
+)
 
 // settingsKeyPlanMode 规划模式（standard | always_plan | always_proceed）。
 //
@@ -84,6 +99,10 @@ var settingsWhitelist = map[string]bool{
 	settingsKeyLogSnapshotMode:  true,
 	settingsKeyLogRetentionDays: true,
 	settingsKeyLogLevel:         true,
+	// 网络代理两键：同一类缺陷——不在白名单时 Patch 直接 400，
+	// 前端表现为「点了应用、刷新后设置没保存上」。
+	settingsKeyProxyEnabled: true,
+	settingsKeyProxyURL:     true,
 }
 
 // settingsValidators 值域校验表（仅校验业务取值，JSON 合法性由 Patch 统一把关）。
@@ -177,6 +196,33 @@ var settingsValidators = map[string]func(json.RawMessage) error{
 	settingsKeyVisionModel:   validateModelSlot(settingsKeyVisionModel),
 	settingsKeyImageModel:    validateModelSlot(settingsKeyImageModel),
 	settingsKeyDecisionModel: validateModelSlot(settingsKeyDecisionModel),
+	settingsKeyProxyEnabled:  validateProxyEnabled,
+	settingsKeyProxyURL:      validateProxyURL,
+}
+
+// validateProxyEnabled 代理开关必须是布尔值。
+func validateProxyEnabled(v json.RawMessage) error {
+	var on bool
+	if err := json.Unmarshal(v, &on); err != nil {
+		return invalidArg("%s 必须是布尔值", settingsKeyProxyEnabled)
+	}
+	return nil
+}
+
+// validateProxyURL 代理地址必须能被 netproxy.Normalize 规整（空串 = 显式清空）。
+//
+// 为什么调 netproxy.Normalize 而不是自己再判一遍：校验口径与运行时构造 transport
+// 的口径必须是**同一份代码**。两边各写一套的经典事故是「能保存但跑不起来」——
+// 例如入口允许 `127.0.0.1:7890`（自动补协议），运行时却用 url.Parse 直接判失败。
+func validateProxyURL(v json.RawMessage) error {
+	var raw string
+	if err := json.Unmarshal(v, &raw); err != nil {
+		return invalidArg("%s 必须是字符串（如 http://127.0.0.1:7890）", settingsKeyProxyURL)
+	}
+	if _, err := netproxy.Normalize(raw); err != nil {
+		return invalidArg("%s 取值非法: %v", settingsKeyProxyURL, err)
+	}
+	return nil
 }
 
 // validateModelSlot 能力模型槽位的**形态**校验器：合法值为 ""（未设置）或
@@ -281,6 +327,28 @@ func (s *SettingsService) Patch(ctx context.Context, patch map[string]json.RawMe
 		}
 	}
 	return s.Get(ctx)
+}
+
+// ProxyConfig 读取网络代理配置（未写过 / 读失败 / 非法值统一回落「关闭 + 空地址」）。
+//
+// 与 PlanMode 同构：读失败一律当作未配置，绝不因存储抖动返回半残状态。
+func (s *SettingsService) ProxyConfig(ctx context.Context) (enabled bool, proxyURL string) {
+	if s == nil || s.main == nil {
+		return false, ""
+	}
+	if raw, err := s.main.Settings().Get(ctx, settingsKeyProxyEnabled); err == nil && len(raw) > 0 {
+		var on bool
+		if json.Unmarshal(raw, &on) == nil {
+			enabled = on
+		}
+	}
+	if raw, err := s.main.Settings().Get(ctx, settingsKeyProxyURL); err == nil && len(raw) > 0 {
+		var u string
+		if json.Unmarshal(raw, &u) == nil {
+			proxyURL = strings.TrimSpace(u)
+		}
+	}
+	return enabled, proxyURL
 }
 
 // DisabledSOPs 读取用户关闭的工程规范 ID 列表（未写过 / 读失败均返回 nil = 全开）。

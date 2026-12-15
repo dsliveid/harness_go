@@ -10,6 +10,7 @@ import (
 	"harness-go/internal/apperr"
 	"harness-go/internal/llm"
 	"harness-go/internal/model"
+	"harness-go/internal/netproxy"
 	"harness-go/internal/secret"
 	"harness-go/internal/store"
 )
@@ -26,6 +27,13 @@ type ProviderServiceOptions struct {
 type ProviderService struct {
 	main   *store.MainStore
 	cipher *secret.Cipher
+	// settings 读取网络代理配置（nil = 未接线，等价于直连）。
+	settings *SettingsService
+}
+
+// SetSettings 后置注入设置服务（SettingsService 晚于本服务装配，用 setter 打破顺序依赖）。
+func (s *ProviderService) SetSettings(settings *SettingsService) {
+	s.settings = settings
 }
 
 // NewProviderService 创建厂商用例；cipher 为 nil 时拒绝写入密钥（返回 unavailable）。
@@ -226,11 +234,25 @@ func (s *ProviderService) Test(ctx context.Context, id string, in ProviderTestIn
 		}, nil
 	}
 
+	// 测试连接同样走代理：这是用户验证代理是否可用的第一现场。
+	// 若此处直连成功而实际对话走代理失败，用户会被彻底误导。
+	proxyRaw := ""
+	if s.settings != nil {
+		if enabled, url := s.settings.ProxyConfig(ctx); enabled {
+			proxyRaw = url
+		}
+	}
+	client, cErr := netproxy.Client(proxyRaw, 0)
+	if cErr != nil {
+		return ProviderTestResult{}, apperr.Wrap(cErr, apperr.CodeInvalidArgument, "网络代理配置无效")
+	}
+
 	prov, err := llm.NewOpenAICompat(llm.OpenAICompatConfig{
 		Name:       p.Name,
 		BaseURL:    p.BaseURL,
 		APIKey:     key,
 		MaxRetries: 0,
+		HTTPClient: client,
 	})
 	if err != nil {
 		return ProviderTestResult{}, apperr.Wrap(err, apperr.CodeInvalidArgument, "厂商配置无效")

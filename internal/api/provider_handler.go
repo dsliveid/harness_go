@@ -276,6 +276,27 @@ func (h *handlers) patchSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// testProxy 实测代理连通性：POST /api/v1/settings/proxy/test
+//
+// body: {"proxy_url": "http://127.0.0.1:7890"}（留空 = 用已保存的配置）
+//
+// 为什么需要服务端实测而不是前端猜：浏览器无法在信噪比可控的前提下验证
+// 本地代理是否真能出网（CORS、混合内容、跨域探测都不可靠）。
+// 旧版前端用 Math.random() 伪造延迟 —— 那是最坏的一类「看起来成功」，已废弃。
+func (h *handlers) testProxy(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ProxyURL string `json:"proxy_url"`
+	}
+	if err := decodeJSON(r, &body); err != nil && !isBodyEmpty(err) {
+		writeError(w, r, err)
+		return
+	}
+	res := h.d.Settings.ProbeProxy(r.Context(), body.ProxyURL)
+	// 探测结果不进任何缓存（否则用户会看到上一次的延迟数字）。
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, res)
+}
+
 // ============ 统计与日志（B-4） ============
 func (h *handlers) stats(w http.ResponseWriter, r *http.Request) {
 	stats, err := h.d.Maintenance.Stats(r.Context())

@@ -156,12 +156,13 @@ async function commitDraftToServer(
   prevProviders: Provider[],
   draft: AppSettings,
 ): Promise<{ ok: boolean; changed: boolean }> {
-  // 槽位与厂商两条链路互不影响：都执行完毕再汇总（避免一处失败导致另一处没尝试）
-  const [slotsOk, providersRes] = await Promise.all([
+  // 槽位、厂商与代理三条链路互不影响：都执行完毕再汇总（避免一处失败导致另一处没尝试）
+  const [slotsOk, providersRes, proxyOk] = await Promise.all([
     syncCapabilitySlots(draft.capabilityModels),
     syncProvidersToServer(prevProviders, draft.providers),
+    syncProxySettings(draft.proxyEnabled, draft.proxyUrl),
   ])
-  return { ok: slotsOk && providersRes.ok, changed: providersRes.changed }
+  return { ok: slotsOk && providersRes.ok && proxyOk, changed: providersRes.changed }
 }
 
 /**
@@ -178,6 +179,34 @@ async function syncCapabilitySlots(slots: Record<CapSlot, string>): Promise<bool
     return true
   } catch {
     useUI.getState().toast('error', '保存能力模型槽位失败，请检查服务状态后重试')
+    return false
+  }
+}
+
+/** 服务端持久化的代理配置键（settings 白名单；与后端 settingsKeyProxy* 同名） */
+const PROXY_KEYS = {
+  enabled: 'network.proxy_enabled',
+  url: 'network.proxy_url',
+} as const
+
+/**
+ * 持久化网络代理两键。
+ *
+ * 旧缺陷（勿回退）：`proxyEnabled` / `proxyUrl` 只活在草稿里，提交链路只 PATCH 能力槽位
+ * 与厂商，这两个键从未出门 —— 用户「点应用保存 → 刷新页面」后开关与地址全部回到默认，
+ * 界面却已 toast「设置已应用」。故必须与槽位一样纳入同一批提交。
+ *
+ * 返回是否成功：调用方不得据此跳过其它链路，但必须参与最终 ok 汇总（杜绝假成功）。
+ */
+async function syncProxySettings(enabled: boolean, url: string): Promise<boolean> {
+  try {
+    await api.patchSettings({
+      [PROXY_KEYS.enabled]: enabled,
+      [PROXY_KEYS.url]: (url ?? '').trim(),
+    })
+    return true
+  } catch {
+    useUI.getState().toast('error', '保存网络代理配置失败，请检查服务状态后重试')
     return false
   }
 }
@@ -268,6 +297,17 @@ export const useSettings = create<SettingsState>((set, get) => ({
             },
           }))
         }
+        // 恢复网络代理两键：缺键 = 从没保存过，落回默认（关闭 + 空地址）。
+        // 不做这一层回填的话，服务端明明已存下，刷新后界面仍是默认值 —— 用户会判定「没保存上」。
+        const proxyEnabled = items[PROXY_KEYS.enabled]
+        const proxyUrl = items[PROXY_KEYS.url]
+        set((s) => ({
+          settings: {
+            ...s.settings,
+            proxyEnabled: typeof proxyEnabled === 'boolean' ? proxyEnabled : false,
+            proxyUrl: typeof proxyUrl === 'string' ? proxyUrl : '',
+          },
+        }))
       } catch {
         /* 设置读取失败不阻塞厂商加载 */
       }

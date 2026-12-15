@@ -40,6 +40,18 @@ import (
 	"harness-go/pkg/toolapi"
 )
 
+// setPluginProxySource 向需要出网的插件注入「代理地址来源」。
+//
+// 为什么装配点放在本文件而不是 main.go 的 run()：webfetch 是插件，其包被本文件
+// 独占导入（main.go 不依赖插件子包）。把注入逻辑收敛到这里，既保持了
+// 「新增内置插件只改 builtinFactories」的原有约定，也避免 main.go 多出一条
+// 对 plugins/webfetch 的依赖。
+//
+// source 每次抓取时被调用 ⇒ 改完代理设置下一次调用即生效。
+func setPluginProxySource(source func() string) {
+	webfetch.SetProxySource(source)
+}
+
 // builtinFactories 内置插件清单（顺序即注册顺序）。
 var builtinFactories = []toolapi.Factory{
 	echo.Factory(),

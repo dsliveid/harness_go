@@ -11,6 +11,7 @@ import (
 
 	"harness-go/internal/llm"
 	"harness-go/internal/model"
+	"harness-go/internal/netproxy"
 	"harness-go/internal/secret"
 	"harness-go/internal/store"
 )
@@ -39,14 +40,27 @@ type ProviderResolver struct {
 	fallback     llm.Provider
 	fallbackName string
 
+	// settings 用于读取网络代理配置（可为 nil = 未接线，等价于直连）。
+	settings *SettingsService
+
 	mu    sync.Mutex
 	cache map[string]llm.Provider
+	// cachedProxy 上次构造缓存时使用的代理指纹。
+	//
+	// 用于代理切换时**整体清空**旧缓存：缓存键里虽含代理指纹（保证取到正确条目），
+	// 但旧 client 的 Transport 与连接池会一直驻留。代理是低频变更项，
+	// 变更即全量重建的代价远小于「长期持有一批指向已作废代理的客户端」。
+	cachedProxy string
 }
 
 // NewProviderResolver 构造解析器。
 //
 // cipher 为 nil 表示主库未启用加密（理论上不会，启动即校验）；fallback 为 nil 时
 // 未命中会返回错误（调用方会以明确的 5xx/错误码暴露，而不是静默失败）。
+//
+// settings 为 nil 时视为「未配置代理」（opt-in 依赖：保持既有测试桩与第三方宿主可用）。
+//
+// 代理来源经 SetSettings 后置注入（见该函数注释），故构造参数保持不变。
 func NewProviderResolver(
 	main *store.MainStore,
 	cipher *secret.Cipher,
@@ -196,10 +210,36 @@ func modelIn(p model.Provider, mid string) bool {
 	return false
 }
 
+// SetSettings 后置注入设置服务（打破装配顺序依赖）。
+//
+// 为什么用 setter 而不是构造参数：SettingsService 晚于 ProviderResolver 装配
+// （settings 依赖 mainStore，而 resolver 在更早的阶段就要可用）。
+// 与 SOPService.SetDisabledProvider / SetPlanModeProvider 保持同一手法。
+//
+// 未注入（nil）⇒ 视为未配置代理，行为与改造前完全一致。
+func (r *ProviderResolver) SetSettings(s *SettingsService) {
+	r.mu.Lock()
+	r.settings = s
+	// 代理来源变了，旧缓存必须失效（否则会继续用直连的旧 client）。
+	r.cache = make(map[string]llm.Provider)
+	r.mu.Unlock()
+}
+
 // build 构造（或复用缓存的）OpenAI 兼容 provider；第二个返回值为裸模型名（见 Resolve）。
 func (r *ProviderResolver) build(p model.Provider, modelID string) (llm.Provider, string, error) {
-	key := fmt.Sprintf("%s@%d@%s", p.ID, p.UpdatedAt, modelID)
+	// 代理指纹纳入缓存键：改完设置必须**立即生效**，不能等进程重启。
+	// 若只用 providerID@updatedAt，用户改了代理后会继续复用旧 client（旧 Transport），
+	// 表现为「设置保存了但流量仍走老路由」——这正是最难自查的一类假成功。
+	proxyRaw := r.proxyURL()
+	key := fmt.Sprintf("%s@%d@%s@%s", p.ID, p.UpdatedAt, modelID, proxyRaw)
 	r.mu.Lock()
+	// 代理指纹变化 ⇒ 整体作废旧缓存（旧 Transport / 连接池不能留）。
+	if r.cachedProxy != proxyRaw {
+		if len(r.cache) > 0 {
+			r.cache = make(map[string]llm.Provider)
+		}
+		r.cachedProxy = proxyRaw
+	}
 	cached, ok := r.cache[key]
 	r.mu.Unlock()
 	if ok && cached != nil {
@@ -219,10 +259,21 @@ func (r *ProviderResolver) build(p model.Provider, modelID string) (llm.Provider
 		apiKey = string(plain)
 	}
 
+	client, err := netproxy.Client(proxyRaw, 0)
+	if err != nil {
+		// 代理地址非法（理论上入口已拦，此处防御）→ 不静默直连：
+		// 静默回落会让用户以为流量走了代理，实际裸连并泄露真实 IP。
+		if r.logger != nil {
+			r.logger.Error("代理配置无效，厂商调用无法建立", "provider", p.ID, "err", err)
+		}
+		return r.useFallback("网络代理配置无效")
+	}
+
 	prov, err := llm.NewOpenAICompat(llm.OpenAICompatConfig{
-		Name:    p.Name,
-		BaseURL: p.BaseURL,
-		APIKey:  apiKey,
+		Name:       p.Name,
+		BaseURL:    p.BaseURL,
+		APIKey:     apiKey,
+		HTTPClient: client,
 	})
 	if err != nil {
 		if r.logger != nil {
@@ -235,10 +286,22 @@ func (r *ProviderResolver) build(p model.Provider, modelID string) (llm.Provider
 	r.cache[key] = prov
 	r.mu.Unlock()
 	if r.logger != nil {
-		// 只打印模型与端点，绝不打印密钥
-		r.logger.Info("模型已按 providers 表解析", "provider", p.Name, "model", modelID, "base_url", p.BaseURL)
+		// 只打印模型与端点，绝不打印密钥；代理只打印「是否启用」，避免泄露地址里的凭据。
+		r.logger.Info("模型已按 providers 表解析", "provider", p.Name, "model", modelID,
+			"base_url", p.BaseURL, "proxy", proxyRaw != "")
 	}
 	return prov, modelID, nil
+}
+
+// proxyURL 返回当前生效的代理地址（未启用 / 未接线一律返回空串 = 直连）。
+//
+// 每轮解析都实时读设置：这是「改完设置不用重启」的实现基础。
+func (r *ProviderResolver) proxyURL() string {
+	enabled, url := r.settings.ProxyConfig(context.Background())
+	if !enabled {
+		return ""
+	}
+	return url
 }
 
 // useFallback 回退到环境变量/fake provider。

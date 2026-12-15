@@ -66,6 +66,23 @@ var (
 	buildTime = "unknown"
 )
 
+// proxyProvider 网络代理配置来源（装配期由 run() 注入 SettingsService）。
+//
+// 为什么用包级可变函数而不是层层传参：run_command 执行器与 webfetch 插件
+// 分别处在 hostimpl / plugins 两棵子树，它们都不知道 SettingsService 的存在。
+// 用一个装配期注入的取值函数，比为了传一个字符串而改动整条构造链更克制。
+//
+// 未注入时返回空串（= 直连），保证既有测试与第三方宿主行为不变。
+var proxyProvider func() string
+
+// proxyForCommand run_command 子进程的代理地址来源（未启用 / 未注入 = 空串 = 直连）。
+func proxyForCommand() string {
+	if proxyProvider == nil {
+		return ""
+	}
+	return proxyProvider()
+}
+
 // defaultSystemBase 默认系统提示兜底。
 //
 // # 为什么这里不再内联一份文本
@@ -520,9 +537,13 @@ func run() error {
 		RulesFunc: sopSvc.BindRules(),
 	})
 	toolHost.SetChildRunner(childRunner)
+	// 网络代理（终端通道）：ProxySource 每命令现取，实现「改完设置立即生效」。
+	// 注意作用域——本注入只覆盖**服务端本地执行**的 run_command；设备端（桌面/移动）
+	// 执行的命令由端侧 runner 自行决定是否注入，服务端 env 不过网。
 	toolHost.SetCommandRunner(hostimpl.NewCommandRunner(hostimpl.CommandOptions{
 		Root:         workDir,
 		EnvWhitelist: commandEnvWhitelist,
+		ProxySource:  proxyForCommand,
 	}))
 	toolHost.SetLLM(&llmAdapter{resolver: modelResolver})
 	toolHost.SetEvents(&eventsAdapter{bus: bus})
@@ -534,8 +555,12 @@ func run() error {
 	//
 	// 无条件注入：即使 env 兜底为 nil 也要注入 —— 解析器会据此返回诚实的
 	// 「图像能力未启用」错误（而不是像旧代码那样保持 nil 让插件报同一句话却毫无线索）。
-	toolHost.SetImages(service.NewImageProviderResolver(
-		mainStore, secretCipher, logger, buildImageProviderFromEnv(logger)))
+	//
+	// 网络代理：settings 在更晚阶段才装配，故此处先构造解析器，代理来源通过
+	// imageResolver.SetSettings(settingsSvc) 后置注入（与 ProviderResolver 同一手法）。
+	imageResolver := service.NewImageProviderResolver(
+		mainStore, secretCipher, logger, buildImageProviderFromEnv(logger))
+	toolHost.SetImages(imageResolver)
 	// 记忆文件 → 检索索引：启动期全量同步一次。
 	//
 	// ⚠️ 这只是"兜底对齐"，不是唯一同步时机 —— 写后同步（record_memory 成功
@@ -747,6 +772,25 @@ func run() error {
 		Cipher: secretCipher,
 	})
 	settingsSvc := service.NewSettingsService(mainStore)
+	// 网络代理接线（LLM 通道）：ProviderResolver 每轮解析时实时读代理配置，
+	// 并按代理指纹重建 client —— 改完设置立即生效，无需重启。
+	modelResolver.SetSettings(settingsSvc)
+	// 网络代理接线（图像/视觉通道）：同一份代理配置。
+	imageResolver.SetSettings(settingsSvc)
+	// 网络代理接线（厂商「测试连接」通道）：用户验证代理可用性的第一现场。
+	providerSvc.SetSettings(settingsSvc)
+
+	// 网络代理：向 run_command 与 webfetch 注入「代理地址来源」。
+	//
+	// 两处都是**函数式注入**而非值注入：每次执行都现取配置，
+	// 才能做到「改完设置下一次调用即生效」，不需要重启进程。
+	proxyProvider = func() string {
+		if enabled, url := settingsSvc.ProxyConfig(ctx); enabled {
+			return url
+		}
+		return ""
+	}
+	setPluginProxySource(proxyProvider)
 	// 原生 SOP 的「逐条启停」与「规划模式」来源：settings 表（每 Run 重读 → 改完即生效）。
 	// 后置注入而非构造注入：SOPService 早于 SettingsService 装配（打破循环依赖）。
 	sopSvc.SetDisabledProvider(settingsSvc.DisabledSOPs)

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"harness-go/internal/netproxy"
 	"harness-go/pkg/toolapi"
 )
 
@@ -39,6 +40,10 @@ type CommandOptions struct {
 	Root string
 	// Env 白名单继承的宿主环境变量键（其余透传请求 Env）。
 	EnvWhitelist []string
+	// ProxySource 网络代理地址来源（装配期注入；nil = 不注入代理变量）。
+	//
+	// 做成函数而不是字符串：命令每次执行都重新取，才能实现「改完代理设置立即生效」。
+	ProxySource func() string
 }
 
 // NewCommandRunner 创建真实命令执行器。
@@ -82,7 +87,7 @@ func (r *commandRunner) Run(ctx context.Context, req toolapi.CommandRequest) (to
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, req.Cmd, req.Args...)
 	cmd.Dir = dir
-	cmd.Env = childCommandEnv(req.Env, r.opts.EnvWhitelist)
+	cmd.Env = childCommandEnv(req.Env, r.opts.EnvWhitelist, r.opts.ProxySource)
 	// Unix 下把子进程放进独立进程组，让 killTree 的 kill(-pid) 能覆盖整棵树，
 	// 同时保证绝不会误杀服务端自身（服务端不在该组）。Windows 由 Job Object 负责。
 	setProcessGroup(cmd)
@@ -228,9 +233,13 @@ func exitCodeOf(err error) int {
 	return -1
 }
 
-// childCommandEnv 组装子进程环境：宿主白名单 + 请求 Env。
+// childCommandEnv 组装子进程环境：宿主白名单 + 请求 Env + 网络代理变量。
 // 白名单为空时仅透传请求 Env（最小暴露）。
-func childCommandEnv(reqEnv map[string]string, whitelist []string) []string {
+//
+// 代理变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY 大小写六组）由内核
+// **主动追加**，不依赖 EnvWhitelist 透传：终端内的 curl / git / npm / pip 统一走代理，
+// 正是用户开代理的核心诉求。NO_PROXY 固定含回环，避免本地服务被绕进代理。
+func childCommandEnv(reqEnv map[string]string, whitelist []string, proxySource func() string) []string {
 	var out []string
 	keep := map[string]bool{}
 	for _, k := range whitelist {
@@ -244,6 +253,26 @@ func childCommandEnv(reqEnv map[string]string, whitelist []string) []string {
 		}
 	}
 	for k, v := range reqEnv {
+		out = append(out, k+"="+v)
+	}
+	out = append(out, commandProxyEnv(proxySource)...)
+	return out
+}
+
+// commandProxyEnv 生成代理环境变量（未启用 / 地址非法 / 未注入时返回 nil）。
+//
+// 地址非法时**不注入而非报错**：命令本身仍应能执行（用户可能在配好代理前
+// 先用 curl 直连排查），代理缺失属于可降级项。
+func commandProxyEnv(proxySource func() string) []string {
+	if proxySource == nil {
+		return nil
+	}
+	env, err := netproxy.EnvVars(proxySource())
+	if err != nil || len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for k, v := range env {
 		out = append(out, k+"="+v)
 	}
 	return out

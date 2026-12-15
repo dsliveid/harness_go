@@ -163,6 +163,8 @@ func NewRouter(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/v1/providers/{pid}/secret", h.revealProviderKey)
 	mux.HandleFunc("GET /api/v1/settings", h.getSettings)
 	mux.HandleFunc("PATCH /api/v1/settings", h.patchSettings)
+	// 网络代理连通性实测（设置 → 网络代理「测试连接」）：真实发起一次经代理的请求。
+	mux.HandleFunc("POST /api/v1/settings/proxy/test", h.testProxy)
 	mux.HandleFunc("GET /api/v1/stats", h.stats)
 	mux.HandleFunc("GET /api/v1/logs", h.logs)
 	// 日志与审计查询（admin scope：日志含他人会话内容、IP、错误堆栈）

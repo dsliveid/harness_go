@@ -58,6 +58,7 @@ import {
   type ProviderModelsInput,
   type ProviderModelsResult,
   type ProviderSecretResult,
+  type ProxyProbeResult,
   type ProviderTestInput,
   type ProviderTestResult,
   type Project as ApiProject,
@@ -520,6 +521,8 @@ export interface ApiClient {
   // 配置 / 统计 / 日志（B-4）
   getSettings(): Promise<Record<string, unknown>>
   patchSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>>
+  /** 实测网络代理连通性（proxyUrl 留空 = 用已保存配置） */
+  testProxy(proxyUrl?: string): Promise<ProxyProbeResult>
   getStats(): Promise<Record<string, unknown>>
   getLogs(params?: LogsQuery): Promise<LogsResponse>
   /** LLM 调用流水（跨会话；天库结构化审计，非 app.log 文本日志） */
@@ -1989,6 +1992,19 @@ export const realApi: ApiClient = {
       body: JSON.stringify(patch),
     })
     return res.items ?? {}
+  },
+  /**
+   * 实测网络代理连通性（服务端真实发起一次经代理的请求）。
+   *
+   * proxyUrl 留空 = 用服务端已保存的配置。
+   * 后端探测失败也返回 200，由 ok 字段区分 —— 调用方必须读 ok 而不是只看 HTTP 状态。
+   */
+  async testProxy(proxyUrl?: string) {
+    return request<ProxyProbeResult>(API_PATHS.settingsProxyTest, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ proxy_url: proxyUrl ?? '' }),
+    })
   },
   async getStats() {
     return request<Record<string, unknown>>(API_PATHS.stats, { headers: authHeaders() })
