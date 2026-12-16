@@ -72,6 +72,33 @@ const (
 	MsgWorkspaceInvoke MessageType = "workspace.invoke"
 	// MsgWorkspaceInvokeResult 端→服：能力原语调用结果（信封 ID 必须逐字回显）。
 	MsgWorkspaceInvokeResult MessageType = "workspace.invoke.result"
+
+	// ---------- 浏览器调试会话（方案 C 桌面端宿主，2026-12）----------
+	//
+	// 🚨 为什么必须新增一族帧，而不是复用 workspace.invoke：
+	//
+	// 现有所有通道都是**服务端发起 → 端侧应答**（按信封 ID 配对）。
+	// 而画面帧是**端侧自主产生、持续推给服务端的单向流**，没有"请求方"也无从配对 ——
+	// 硬塞进 workspace.invoke 会出现「服务端必须先发一个请求，端侧才能回一帧」，
+	// 而 screencast 每秒数帧，等于每秒伪造一个请求，语义与资源双双失控。
+	//
+	// 因此 browser.stream 是**本协议中唯一的端侧主动单向推送帧**。
+
+	// MsgBrowserStream 端→服：浏览器会话事件流（画面帧 / console / network / journal）。
+	//
+	// 单向、无 ID 配对（服务端不对它应答）。按 payload.session_id 路由到对应会话的 Hub。
+	// 帧类事件可丢（最新值语义），事件类不可静默丢 —— 由服务端 Hub 分层处理。
+	MsgBrowserStream MessageType = "browser.stream"
+
+	// MsgBrowserSession 服→端：会话控制（start / close / snapshot）。
+	MsgBrowserSession MessageType = "browser.session"
+	// MsgBrowserSessionResult 端→服：会话控制结果。
+	MsgBrowserSessionResult MessageType = "browser.session.result"
+
+	// MsgBrowserInput 服→端：注入输入（点击 / 键入 / 按键 / 滚动）。
+	MsgBrowserInput MessageType = "browser.input"
+	// MsgBrowserInputResult 端→服：注入结果。
+	MsgBrowserInputResult MessageType = "browser.input.result"
 )
 
 // 帧级错误码（信封 error.payload.code，与 apperr 的对外错误码区分：
@@ -124,7 +151,13 @@ func (t MessageType) Valid() bool {
 		MsgFsList, MsgFsListResult,
 		// 能力代理原语（workspace.invoke 请求 / 应答）。
 		// 漏掉这两个会让端侧的应答被当成未知帧，进而连锁触发断连 + R3 杀对话。
-		MsgWorkspaceInvoke, MsgWorkspaceInvokeResult:
+		MsgWorkspaceInvoke, MsgWorkspaceInvokeResult,
+		// 浏览器调试会话族（2026-12 桌面端宿主）。
+		// 🚨 五个必须**一次加全**：漏任何一个都会让该方向的帧被判未知帧
+		// → 断连 → R3 杀对话（与上面 workspace.invoke 同款事故）。
+		// 端侧 hd_protocol::MessageType 必须同步，且有逐项比对的测试守着。
+		MsgBrowserStream, MsgBrowserSession, MsgBrowserSessionResult,
+		MsgBrowserInput, MsgBrowserInputResult:
 		return true
 	}
 	return false
@@ -434,6 +467,139 @@ type WorkspaceSnapshotMeta struct {
 	Kind string `json:"kind,omitempty"`
 	// Size 原文件字节数（新建文件时为 0）。
 	Size int64 `json:"size,omitempty"`
+}
+
+// ---------- 浏览器调试会话 payload（方案 C 桌面端宿主，2026-12）----------
+
+// BrowserSessionOp 会话控制操作名（MsgBrowserSession 的 Op 字段）。
+const (
+	// BrowserOpStart 拉起长驻浏览器并导航（端侧随后开始推 browser.stream）。
+	BrowserOpStart = "start"
+	// BrowserOpClose 关闭会话并杀浏览器子进程。
+	BrowserOpClose = "close"
+	// BrowserOpSnapshot 取即时调试快照（DOM / 最近事件）。
+	BrowserOpSnapshot = "snapshot"
+)
+
+// BrowserStreamPayload 端→服：会话事件流单帧（MsgBrowserStream）。
+//
+// 🚨 这是本协议**唯一的端侧主动单向推送帧**：服务端不对它应答。
+// 因此没有 OK/Code/Error 三件套，也不需要信封 ID 配对。
+type BrowserStreamPayload struct {
+	// SessionID 会话 ID（服务端生成、经 browser.session 下发给端侧）。
+	//
+	// 服务端按它路由到对应会话的 Hub。一台设备可同时跑多个会话，
+	// 因此**不能按 device_id 路由**（否则多会话画面会串台）。
+	SessionID string `json:"session_id"`
+	// Seq 端侧会话内单调递增序号（服务端 Hub 会重新编号，此字段仅用于端侧自查与去乱序）。
+	Seq int64 `json:"seq,omitempty"`
+	// Kind 事件类型（见 BrowserEvent* 常量）。
+	Kind string `json:"kind"`
+	// At 事件发生时间（Unix 毫秒）。
+	At int64 `json:"at,omitempty"`
+
+	// ---- 帧（Kind = BrowserEventFrame）----
+	// Data base64 编码的 JPEG 画面。
+	Data string `json:"data,omitempty"`
+	// W / H 帧宽高（面板做坐标映射用）。
+	W int `json:"w,omitempty"`
+	H int `json:"h,omitempty"`
+
+	// ---- console（Kind = BrowserEventConsole）----
+	// Level console 级别（log/warning/error/exception）。
+	Level string `json:"level,omitempty"`
+	// Text 日志文本或异常描述。
+	Text string `json:"text,omitempty"`
+
+	// ---- network（Kind = BrowserEventNetwork）----
+	// Phase request / done。
+	Phase string `json:"phase,omitempty"`
+	// URL / Method 请求地址与方法。
+	URL    string `json:"url,omitempty"`
+	Method string `json:"method,omitempty"`
+	// ReqID CDP requestId（配对 request 与 done）。
+	ReqID string `json:"request_id,omitempty"`
+	// NetOK 请求是否成功（仅 phase=done 有意义）。
+	NetOK bool `json:"ok,omitempty"`
+	// NetError 失败原因（仅 phase=done 且失败时）。
+	NetError string `json:"error,omitempty"`
+}
+
+// 浏览器事件类型（BrowserStreamPayload.Kind 与 BrowserSessionResultPayload 的 Journal 共用）。
+const (
+	// BrowserEventFrame 画面帧（最新值语义，可丢）。
+	BrowserEventFrame = "frame"
+	// BrowserEventConsole console 日志 / 运行时异常。
+	BrowserEventConsole = "console"
+	// BrowserEventNetwork 网络请求事件。
+	BrowserEventNetwork = "network"
+	// BrowserEventJournal 动作流水（navigate / click / type / scroll）。
+	BrowserEventJournal = "journal"
+	// BrowserEventState 会话状态变更。
+	BrowserEventState = "state"
+)
+
+// BrowserSessionPayload 服→端：会话控制请求（MsgBrowserSession）。
+type BrowserSessionPayload struct {
+	// SessionID 会话 ID（端侧据此命名内部会话，不自行生成）。
+	SessionID string `json:"session_id"`
+	// Op 操作（start / close / snapshot）。
+	Op string `json:"op"`
+	// URL 初始页面（仅 start 使用；可空 = about:blank）。
+	URL string `json:"url,omitempty"`
+}
+
+// BrowserSessionResultPayload 端→服：会话控制结果（MsgBrowserSessionResult）。
+type BrowserSessionResultPayload struct {
+	// SessionID 会话 ID（逐字回显）。
+	SessionID string `json:"session_id"`
+	// Op 操作（逐字回显，便于服务端在乱序应答时核对）。
+	Op string `json:"op,omitempty"`
+	// OK 是否成功。false 时必须带 Error。
+	OK bool `json:"ok"`
+	// Error 可读错误文案（端侧 ExecError 的 Display）。
+	Error string `json:"error,omitempty"`
+
+	// ---- snapshot 结果 ----
+	// URL / Title 当前页面。
+	URL   string `json:"url,omitempty"`
+	Title string `json:"title,omitempty"`
+	// DOM 页面渲染后的可见文本。
+	DOM string `json:"dom,omitempty"`
+	// Console / Network / Journal 最近事件（有界，端侧只保留最近 N 条）。
+	Console []BrowserStreamPayload `json:"console,omitempty"`
+	Network []BrowserStreamPayload `json:"network,omitempty"`
+	Journal []BrowserStreamPayload `json:"journal,omitempty"`
+}
+
+// BrowserInputPayload 服→端：注入输入（MsgBrowserInput）。
+type BrowserInputPayload struct {
+	// SessionID 目标会话。
+	SessionID string `json:"session_id"`
+	// Kind click / type / key / scroll / move。
+	Kind string `json:"kind"`
+	// X / Y 页面 CSS 像素坐标（**不是**截图缩放后的像素）。
+	X float64 `json:"x,omitempty"`
+	Y float64 `json:"y,omitempty"`
+	// Text 输入文本（kind=type）。
+	Text string `json:"text,omitempty"`
+	// Selector 可选目标选择器。
+	Selector string `json:"selector,omitempty"`
+	// Key 按键名（kind=key）。
+	Key string `json:"key,omitempty"`
+	// DX / DY 滚动量（kind=scroll）。
+	DX float64 `json:"dx,omitempty"`
+	DY float64 `json:"dy,omitempty"`
+}
+
+// BrowserInputResultPayload 端→服：注入结果（MsgBrowserInputResult）。
+type BrowserInputResultPayload struct {
+	// SessionID 会话 ID（逐字回显）。
+	SessionID string `json:"session_id"`
+	// OK 是否成功。
+	OK bool `json:"ok"`
+	// Error 失败原因。
+	Error string `json:"error,omitempty"`
 }
 
 // TaskDispatchPayload 任务派发（C-4；A 阶段冻结的必选形状 + v2 增量可选字段）。

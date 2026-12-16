@@ -131,6 +131,16 @@ type Deps struct {
 	//
 	// 埋点约定：写路径**必须在 DB 事务提交之后**调用 Publish*，否则客户端回查读到旧值。
 	SessionEvents *sessionbus.Bus
+	// BrowserSessions 浏览器调试会话注册中心（nil 时 /browser/sessions* 返回 503）。
+	//
+	// 与 DeviceTask / DeviceState 同口径：api 层只依赖"能力"，装配由 cmd 决定。
+	// 它承载「浏览器从一次性工具升级为长驻可附着会话」这件事，
+	// 面板的实时画面 / 调试详情 / 点击接管全部挂在这里（详见 browser_handler.go 头注释）。
+	BrowserSessions BrowserSessions
+	// BrowserStreams 浏览器会话事件流汇聚（nil 时 /stream 返回 503）。
+	// 为什么与 BrowserSessions 分成两个字段：注册中心管「会话是否存在」，
+	// Hub 管「事件怎么广播给多端」，二者生命周期不同（Hub 随会话创建/销毁）。
+	BrowserStreams BrowserStreams
 	Bus           *events.Bus
 	Auth          *auth.Service
 	AuthConfig    AuthConfig

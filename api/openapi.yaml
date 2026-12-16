@@ -2106,6 +2106,312 @@ paths:
               schema: { $ref: "#/components/schemas/ErrorBody" }
         "503":
           $ref: "#/components/responses/DeviceUnavailable"
+  /api/v1/browser/sessions:
+    get:
+      tags: [browser]
+      summary: 列出浏览器调试会话（**需用户令牌**）
+      description: |
+        浏览器调试会话是「可被多端同时观测的资源」，与对话会话（sessions）不是同一概念：
+        同一个对话会话可开出多个浏览器会话，也可能一个都没有。
+
+        与既有 `browser_text/click/type/scroll/screenshot/probe` 六个**无状态动作**工具的区别：
+        那六个每次调用起浏览器、干完即关；本端点管理的是**长驻会话**，
+        面板据此附着观测（实时画面 + console/network/elements/动作流水）。
+
+        响应中的 `readonly` 表示**调用端视角**：
+        请求头 `X-Browser-View: readonly`（移动端）时为 `true`，前端据此隐藏接管入口。
+        服务端仍会对 `/input` 强制校验（隐藏按钮不是安全边界）。
+      responses:
+        "200":
+          description: 会话列表（按创建时间倒序）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/BrowserSession" }
+                  readonly:
+                    type: boolean
+                    description: 调用端是否为只读视角
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: 浏览器会话功能未装配（服务端缺少会话注册中心）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+    post:
+      tags: [browser]
+      summary: 创建浏览器调试会话（拉起宿主浏览器；**需用户令牌**）
+      description: |
+        创建并启动一个长驻会话。返回时浏览器**已就绪**或**明确失败**，
+        不做「注册成功、后台慢慢启动」的异步语义（那会让调用方拿到状态未知的 ID）。
+
+        `host_device_id` 决定宿主路由（**先判 DeviceID，再判能力**）：
+        - 省略/空串 → 服务端本地宿主；
+        - 非空 → 该桌面端设备宿主。设备离线或端侧通道未接线时**显式报错**，
+          **绝不静默降级到服务端本地**（否则用户以为在调试自己桌面的登录态，实际跑在服务器上）。
+
+        只读端（移动端，`X-Browser-View: readonly`）调用本端点返回 `403` ——
+        创建等于「拉起浏览器并可能被接管」，移动端只可查看已有会话。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url:
+                  type: string
+                  description: 初始页面 URL（仅 http/https；省略则 about:blank）
+                host_device_id:
+                  type: string
+                  description: 可选：宿主设备 ID（省略 = 服务端本地）
+      responses:
+        "201":
+          description: 会话已创建并就绪
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BrowserSession" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: 只读端（移动端）不可创建会话
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: 宿主不可用（未装配设备宿主 / 设备离线 / 无 Chromium）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+  /api/v1/browser/sessions/{sid}:
+    parameters:
+      - name: sid
+        in: path
+        required: true
+        schema: { type: string }
+        description: 浏览器会话 ID（browser_open 返回）
+    get:
+      tags: [browser]
+      summary: 浏览器会话详情（**需用户令牌**）
+      description: |
+        归属校验：查询他人会话时按 `404 not_found` 处理（不做存在性泄漏）。
+      responses:
+        "200":
+          description: 会话详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session: { $ref: "#/components/schemas/BrowserSession" }
+                  readonly: { type: boolean }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: 浏览器会话功能未装配
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+    delete:
+      tags: [browser]
+      summary: 关闭浏览器会话并释放浏览器进程（幂等；**需用户令牌**）
+      description: |
+        幂等：会话已不存在视为已关闭（重复调用不报错）。
+        关闭会中断其他端的调试，故只读端（移动端）调用返回 `403`。
+      responses:
+        "200":
+          description: 已关闭
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  closed: { type: boolean }
+                  id: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: 只读端（移动端）不可关闭会话
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: 浏览器会话功能未装配
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+  /api/v1/browser/sessions/{sid}/stream:
+    parameters:
+      - name: sid
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [browser]
+      summary: 浏览器会话事件流（SSE；**需用户令牌**）
+      description: |
+        **多端可见的传输层**：Web / 桌面端 / 移动端订阅同一条流，
+        服务端把宿主产生的画面帧与调试事件广播给所有订阅端。
+
+        帧格式：
+        ```
+        event: browser.frame
+        data: {"type":"browser.frame","seq":12,"at":<ms>,"data":{"session_id","format":"jpeg","data":"<base64>","w":1280,"h":800}}
+
+        event: browser.console
+        data: {"type":"browser.console","seq":13,"at":<ms>,"data":{"level":"error","text":"..."}}
+
+        event: browser.network
+        data: {"type":"browser.network","seq":14,"at":<ms>,"data":{"phase":"request|done","url":"...","method":"GET"}}
+
+        event: browser.journal
+        data: {"type":"browser.journal","seq":15,"at":<ms>,"data":{"action":"click","x":10,"y":20}}
+
+        event: browser.state
+        data: {"type":"browser.state","seq":16,"at":<ms>,"data":{"state":"ready","url":"..."}}
+
+        event: browser.snapshot
+        data: {"type":"browser.snapshot","at":<ms>,"readonly":false,"session":"b_x"}
+        ```
+
+        语义铁律：
+        - 首帧可能是**最近一帧画面**（`browser.frame`）+ 一条 `browser.snapshot` 声明，
+          用于重连后不黑屏；`browser.snapshot.readonly` 告知调用端视角；
+        - **帧是最新值语义**：慢客户端只保留最新一帧，生产者永不因它阻塞（帧可丢，`seq` 会跳号，属正常）；
+        - **事件不可静默丢弃**：console/network/journal 队列溢出时服务端**断开**该订阅端
+          （浏览器 EventSource 自动重连并重拿首帧），绝不悄悄吞日志；
+        - 新订阅端会回放最近的历史事件（不含帧），保证晚打开面板也能看到已发生的报错；
+        - 每 15s 一条 `: ping` 注释保活。
+      responses:
+        "200":
+          description: SSE 流（`text/event-stream`）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: 见上方的帧格式
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: 浏览器会话功能未装配 / 当前连接不支持流式推送
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+  /api/v1/browser/sessions/{sid}/input:
+    parameters:
+      - name: sid
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [browser]
+      summary: 注入输入（点击/输入/按键/滚动；**需用户令牌**）
+      description: |
+        🔴 **只读端（移动端）在此被服务端强制拒绝（403）** —— 这是
+        「多端可见但移动端只读」的唯一权威边界。前端隐藏按钮只是礼貌，不是安全。
+
+        为什么上行用普通 POST 而不是 WebSocket：服务端已有 SSE 全套底座，
+        而复用它的成本远低于新造一条带鉴权、连接治理的 WS 通道；
+        输入对往返延迟不敏感（几十 ms 可接受）。
+
+        坐标语义：`x`/`y` 为**页面 CSS 像素**（不是截图缩放后的像素）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind:
+                  type: string
+                  enum: [click, type, key, scroll, move]
+                x: { type: number, description: 页面坐标 X（click/move） }
+                y: { type: number, description: 页面坐标 Y（click/move） }
+                text: { type: string, description: 输入文本（type） }
+                selector: { type: string, description: 可选 CSS 选择器 }
+                key: { type: string, description: 按键名（key），如 Enter/Escape/Tab }
+                dx: { type: number, description: 横向滚动量（scroll） }
+                dy: { type: number, description: 纵向滚动量（scroll） }
+      responses:
+        "200":
+          description: 已注入
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: 只读端（移动端）禁止注入输入 / 会话宿主为只读
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: 会话当前不可用（启动中或已崩溃）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: 浏览器会话功能未装配 / 宿主不可用
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+  /api/v1/browser/sessions/{sid}/snapshot:
+    parameters:
+      - name: sid
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [browser]
+      summary: 浏览器会话即时调试快照（**需用户令牌**）
+      description: |
+        非流式：面板切分页（elements / console / network / journal）时按需拉一次。
+        与非流式快照互补的是 `/stream`（实时增量）。
+
+        返回最近 N 条 console/network/journal 与页面可见文本（DOM）。
+        只读端（移动端）同样可读 —— 只读指的是「禁止注入输入」，不是「看不到详情」。
+      responses:
+        "200":
+          description: 快照
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot: { $ref: "#/components/schemas/BrowserSnapshot" }
+                  readonly: { type: boolean }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: 会话当前不可用（启动中或已崩溃）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: 浏览器会话功能未装配 / 宿主不可用
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
   /api/v1/devices/tasks:
     post:
       tags: [devices]
@@ -3465,6 +3771,69 @@ components:
         ok:
           type: boolean
           description: 恒为 true（失败走统一错误体）
+    BrowserSession:
+      type: object
+      description: |
+        浏览器调试会话（长驻，可被多端附着观测）。
+        与对话会话（Session）不是同一概念：同一个对话会话可开多个浏览器会话。
+      properties:
+        id:
+          type: string
+          description: 会话 ID（b_ 前缀 + 16 位十六进制，随机不可枚举）
+        host_device_id:
+          type: string
+          description: |
+            宿主的设备 ID。空串 = 服务端本地宿主；非空 = 该桌面端设备宿主。
+            与 RunRequest.execution_device_id 同源同语义。
+        state:
+          type: string
+          enum: [idle, launching, ready, crashed, closed]
+          description: |
+            状态机：idle → launching → ready → closed；任意活态可 → crashed → closed。
+            crashed **不能**直接回到 ready（故障后必须显式重建会话，杜绝"悄悄重连后状态看似正常"）。
+        current_url:
+          type: string
+        title:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_active_at:
+          type: string
+          format: date-time
+          description: 最后活动时间（空闲回收依据）
+        reason:
+          type: string
+          description: 处于 crashed 时的原因说明（UI 据此说明为什么不可用）
+    BrowserSnapshot:
+      type: object
+      description: 浏览器会话的即时调试快照（非流式，面板切分页时按需拉取）
+      properties:
+        url:
+          type: string
+        title:
+          type: string
+        dom:
+          type: string
+          description: 页面渲染后的可见文本（elements 分页的粗粒度视图）
+        console:
+          type: array
+          description: 最近 console 日志 / 运行时异常（有界缓冲，非全量历史）
+          items:
+            type: object
+            additionalProperties: true
+        network:
+          type: array
+          description: 最近网络请求事件
+          items:
+            type: object
+            additionalProperties: true
+        journal:
+          type: array
+          description: 最近动作流水（Agent 或用户做了什么）
+          items:
+            type: object
+            additionalProperties: true
     ErrorBody:
       type: object
       required: [error]

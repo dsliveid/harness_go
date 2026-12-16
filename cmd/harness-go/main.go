@@ -1,4 +1,4 @@
-// Command harness-go 是 harness_go 的单二进制服务端入口。
+﻿// Command harness-go 是 harness_go 的单二进制服务端入口。
 //
 // 组装顺序（docs/架构设计文档.md §9.3）：
 //
@@ -28,6 +28,8 @@ import (
 
 	"harness-go/internal/agent"
 	"harness-go/internal/api"
+	"harness-go/internal/browser"
+	"harness-go/internal/browser/host"
 	"harness-go/internal/apperr"
 	"harness-go/internal/approval"
 	"harness-go/internal/artifacts"
@@ -902,6 +904,8 @@ func run() error {
 	var devicePathQuery *device.PathQuery
 	// 能力代理 RPC（nil = 设备域未启用 ⇒ 工具读写一律走服务端本地，行为与改造前一致）
 	var deviceWorkspaceProxy *device.WorkspaceProxy
+	// 浏览器会话桥接（nil = 设备域未启用 ⇒ 桌面端宿主不可用，设备会话 fail-closed）
+	var deviceBrowserRelay *device.BrowserRelay
 	// 会话 → 执行端设备解析器（快照 D-UI 与能力代理共用同一实例）。
 	//
 	// 只建一次而不是每次现建：它本身无状态但没有必要反复分配；
@@ -911,6 +915,45 @@ func run() error {
 	// 设备状态广播总线（供 /api/v1/devices/events SSE 实时推送上下线）。
 	// 与 events.Bus 是**两套**总线：后者是 per-Run 序号流，设备状态是「当前态」。
 	deviceState := device.NewStateBus(device.StateBusOptions{})
+
+	// 浏览器调试会话的**会话注册中心 / 流汇聚**（方案 C）。
+	//
+	// ⚠️ 这里刻意先建，且**设备宿主传 nil**：
+	// DeviceHost → Relay → Manager → DeviceHost 构成一个依赖环
+	// （见 browser.Manager.SetDeviceHost 的注释），必须分两步：
+	//   ① 先建 Manager（设备宿主 nil，此时设备会话 fail-closed 而非降级本地）；
+	//   ② 在设备网关装配段建 Relay + DeviceHost，再回注给 Manager。
+	browserExec := ""
+	if toolHost != nil {
+		if c := toolHost.Config(); c != nil {
+			browserExec = c.String("browser.executable", "")
+		}
+	}
+	browserManager := browser.NewManager(browserExec, nil)
+	// 把会话控制器注入工具 Host：browser_open/attach/close 才能取到它。
+	toolHost.SetBrowserSessions(browserManager)
+	// 空闲会话回收：Chromium 常驻内存可达数百 MB，用户关掉面板不等于要立刻关会话，
+	// 但也不能永远留着。默认 30 分钟无活动即回收（Registry.DefaultIdle）。
+	browserReaperCtx, browserReaperStop := context.WithCancel(context.Background())
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-browserReaperCtx.Done():
+				return
+			case <-ticker.C:
+				if reaped := browserManager.Reap(browserReaperCtx); len(reaped) > 0 {
+					logger.Info("浏览器空闲会话已回收", "count", len(reaped), "ids", reaped)
+				}
+			}
+		}
+	}()
+	defer func() {
+		browserReaperStop()
+		// 退出时关闭全部会话：绝不留下孤儿 Chromium 进程。
+		browserManager.CloseAll(context.Background())
+	}()
 	deviceHub := device.NewHub(device.HubOptions{
 		Log:          logger,
 		OfflineAfter: time.Duration(cfg.Devices.OfflineAfterS) * time.Second,
@@ -1002,6 +1045,16 @@ func run() error {
 		// 能力代理（2026-12）：把 `.harness/` 的读写下沉到用户机器上的对应设备。
 		// 与 PathQuery 并列（同为非任务帧 RPC），但承载的是文件读写原语。
 		deviceWorkspaceProxy = device.NewWorkspaceProxy(deviceHub, logger)
+		// 浏览器会话桥接（方案 C 桌面端宿主，2026-12）：
+		// 上行：端侧 browser.stream → 按 session_id 路由到会话 Hub（多端广播）；
+		// 下行：会话控制 / 输入注入 → 复用信封 ID 配对（与 fs.list 同构）。
+		deviceBrowserRelay = device.NewBrowserRelay(deviceHub, browserManager, logger)
+		// 把 Relay 作为 Transport 注入设备宿主，再回注给 Manager 完成依赖环闭合。
+		//
+		// 此时三段链路才真正接通：
+		//   browser_open{host_device_id} → Registry 路由到 DeviceHost → Relay 下发 browser.session
+		//   → 桌面端拉起 Chromium → 端侧推 browser.stream → Relay 按 session_id 找 Hub → 多端可见
+		browserManager.SetDeviceHost(host.NewDeviceHost(deviceBrowserRelay))
 		// 会话 → 设备解析器：能力代理、快照占用查询共用同一实例（单一真源）。
 		sessionDeviceResolver = service.NewSessionDeviceResolver(mainStore, logger)
 		deviceGateway = device.NewGateway(device.GatewayOptions{
@@ -1013,6 +1066,7 @@ func run() error {
 			Handler:        deviceDispatcher.HandleFrame,
 			PathQuery:      devicePathQuery,
 			WorkspaceProxy: deviceWorkspaceProxy,
+			BrowserRelay:   deviceBrowserRelay,
 			PendingCount:   deviceDispatcher.PendingCount,
 		})
 		// C-5：执行面路由接线——device 优先，不可用则静默降级本地（不变量 5）。
@@ -1193,6 +1247,10 @@ func run() error {
 		SessionDevice: sessionDevicePort(sessionDeviceResolver),
 		// 会话列表级 SSE 总线（各端对话列表与状态实时刷新）。
 		SessionEvents: sessionEvents,
+		// 浏览器调试会话（多端可见的承载者）：注册中心 + 事件流汇聚。
+		// 二者由同一个 browser.Manager 实现，生命周期严格对齐（见 internal/browser/manager.go）。
+		BrowserSessions: browserManager,
+		BrowserStreams:  browserManager,
 		Bus:           bus,
 		Auth:          authSvc,
 		AuthConfig: api.AuthConfig{

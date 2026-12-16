@@ -47,6 +47,12 @@ type Options struct {
 	//
 	// 可选能力：未注入时 Artifacts() 返回 nil，插件据此走显式 path 或诚实报错。
 	Artifacts toolapi.ArtifactStore
+	// BrowserSessions 浏览器会话控制器（browser_open/attach/close 的宿主；SetBrowserSessions 注入）。
+	//
+	// 用 any 而非强类型接口的原因：hostimpl 不应反向依赖 internal/plugins/browser
+	// （那会形成 tools → plugins → tools 的循环）。插件侧用类型断言取自己需要的能力
+	// （见 plugins/browser/session_tools.go 的 managerOf），与本包无编译期耦合。
+	BrowserSessions any
 	// ToolSpecsFn 工具规格读取源（lookup_tool 的 schema 真源；SetToolSpecs 注入）。
 	// 接 registry.Specs —— 直接读注册表，不另建副本。
 	ToolSpecsFn func() []toolapi.Spec
@@ -190,6 +196,18 @@ func (h *Host) SetArtifacts(st toolapi.ArtifactStore) { h.opts.Artifacts = st }
 // 与 Snapshots/Bundles 不同，未注入时返回 **nil 而非 stub**：
 // 插件据此分支（nil = 该部署没有资产化能力），比调用一个必然失败的方法更清晰。
 func (h *Host) Artifacts() toolapi.ArtifactStore { return h.opts.Artifacts }
+
+// SetBrowserSessions 后置注入浏览器会话控制器（browser_open/attach/close）。
+//
+// 后置注入的原因：Manager 需要读 config 的 browser.executable，
+// 而 Host 在更早处构造；两者在同一装配函数内不同段落才就绪。
+func (h *Host) SetBrowserSessions(c any) { h.opts.BrowserSessions = c }
+
+// BrowserSessions 返回浏览器会话控制器（未注入时返回 nil）。
+//
+// 返回 nil 的语义是「本部署没有浏览器会话能力」，插件据此**明确报错**，
+// 而不是伪装成"会话不存在"（后者会让排查方向完全跑偏）。
+func (h *Host) BrowserSessions() any { return h.opts.BrowserSessions }
 
 // Bundles 实现 toolapi.Host（阶段 G 填实；未注入时诚实报错）。
 func (h *Host) Bundles() toolapi.BundleStore {

@@ -257,6 +257,26 @@ func NewRouter(d Deps) http.Handler {
 	// 语义：首帧全量快照 + 增量上下线事件；不做 Last-Event-ID 续传
 	// （设备状态是「当前态」，重连重拿快照即可 —— 详见 device_events_handler.go 头注释）。
 	mux.HandleFunc("GET /api/v1/devices/events", h.deviceEvents)
+
+	// 浏览器调试会话（方案 C：宿主可路由 + 服务端统一会话注册与流汇聚）。
+	//
+	// 为什么单独一族端点而不是挂到 sessions 下：
+	// 浏览器会话是「可被多端同时观测的资源」，与对话会话（sessions）不是同一概念 ——
+	// 同一个对话会话可以开出多个浏览器会话，也可能一个都没有。
+	// 全部落在 /api/** 下由全局 Auth 中间件强制令牌。
+	//
+	// 只读语义（移动端）：调用端带 `X-Browser-View: readonly` 头时，
+	// /input、创建、关闭一律 403 —— **服务端强制**，不依赖前端隐藏按钮。
+	mux.HandleFunc("GET /api/v1/browser/sessions", h.browserSessions)
+	mux.HandleFunc("POST /api/v1/browser/sessions", h.createBrowserSession)
+	mux.HandleFunc("GET /api/v1/browser/sessions/{sid}", h.getBrowserSession)
+	mux.HandleFunc("DELETE /api/v1/browser/sessions/{sid}", h.closeBrowserSession)
+	// SSE 事件流：首帧补最近画面（避免重连黑屏），随后帧 + console/network/journal 增量。
+	mux.HandleFunc("GET /api/v1/browser/sessions/{sid}/stream", h.browserStream)
+	// 上行输入（点击/输入/按键/滚动）：普通 POST 足够 —— 输入对往返延迟不敏感。
+	mux.HandleFunc("POST /api/v1/browser/sessions/{sid}/input", h.browserInput)
+	// 即时快照：面板切分页（elements/console/network/journal）时按需拉一次。
+	mux.HandleFunc("GET /api/v1/browser/sessions/{sid}/snapshot", h.browserSnapshot)
 	// 调试/联调派发端点（docs/Agent自驱动联调CLI实施计划.md §3）
 	// 与产品侧工具执行的区别：无 Run、无会话、无审批等待 —— 审批同步判定，
 	// 非只读工具直接 403。详见 device_tasks_handler.go 头注释。

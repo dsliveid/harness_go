@@ -34,6 +34,53 @@ var allMessageTypes = []MessageType{
 	MsgFsListResult,
 	MsgWorkspaceInvoke,
 	MsgWorkspaceInvokeResult,
+	MsgBrowserStream,
+	MsgBrowserSession,
+	MsgBrowserSessionResult,
+	MsgBrowserInput,
+	MsgBrowserInputResult,
+}
+
+// browserFrameNames 浏览器会话族帧类型的字符串名（与端侧 hd_protocol 逐项对应）。
+//
+// 🚨 这张表是**跨语言白名单同步**的单一事实来源：
+// 端侧 crates/hd-protocol/src/envelope.rs 的 MessageType 必须与它一一对应。
+// 任一侧漏加都会让该方向的帧被判未知帧 → 断连 → R3 杀对话
+// （与 MsgWorkspaceInvoke 那次事故完全同型）。
+var browserFrameNames = []string{
+	"browser.stream",
+	"browser.session",
+	"browser.session.result",
+	"browser.input",
+	"browser.input.result",
+}
+
+// TestBrowserFramesWhitelisted 单独钉死浏览器会话族 5 帧（本期新增，事故高发区）。
+func TestBrowserFramesWhitelisted(t *testing.T) {
+	for _, name := range browserFrameNames {
+		mt := MessageType(name)
+		if !mt.Valid() {
+			t.Fatalf("浏览器会话帧 %q 必须 Valid()==true（否则该方向帧被判未知帧 → 断连）", name)
+		}
+	}
+	// 反向守护：常量值与名字表必须逐字一致，防止「改了常量忘了改表」。
+	declared := []MessageType{
+		MsgBrowserStream,
+		MsgBrowserSession,
+		MsgBrowserSessionResult,
+		MsgBrowserInput,
+		MsgBrowserInputResult,
+	}
+	if len(declared) != len(browserFrameNames) {
+		t.Fatalf("浏览器会话帧数量不一致：常量 %d 个，名字表 %d 个",
+			len(declared), len(browserFrameNames))
+	}
+	for i, mt := range declared {
+		if string(mt) != browserFrameNames[i] {
+			t.Fatalf("第 %d 个浏览器会话帧名不一致：常量 %q，名字表 %q",
+				i, string(mt), browserFrameNames[i])
+		}
+	}
 }
 
 // TestAllMessageTypesAreValid 每一个已定义的帧类型都必须被 Valid() 认作合法。

@@ -70,6 +70,11 @@ type GatewayOptions struct {
 	// 与 PathQuery 并列而非合并：两者是不同的能力域（目录浏览 vs 文件读写），
 	// 共用同一套「非任务帧请求-应答」机制，但各自的超时/上限/错误语义不同。
 	WorkspaceProxy *WorkspaceProxy
+	// BrowserRelay 浏览器会话端侧桥接（nil 时 browser.* 帧按「无等待者」静默丢弃）。
+	//
+	// 为什么用**具体类型而非接口**：网关是协议层，relay 也是协议层（同包），
+	// 二者不存在需要解耦的跨层依赖；而 HubSource 那层接口留在 relay 内部即可。
+	BrowserRelay *BrowserRelay
 	// PendingCount 待派发任务数（填充 pong.pending；nil 恒 0）。
 	PendingCount func(deviceID string) int
 	// AcceptOptions 覆盖 WS 升级参数（测试用）。
@@ -86,6 +91,11 @@ type Gateway struct {
 	handler        FrameHandler
 	pathQuery      *PathQuery
 	workspaceProxy *WorkspaceProxy
+	// browserRelay 浏览器会话端侧桥接（nil 表示本部署未启用浏览器会话能力）。
+	//
+	// nil 时：browser.stream 上行帧被静默丢弃（不报错，避免触发端侧断连重连风暴）；
+	// 下行请求由 relay 自身装配层拒绝（见 cmd 装配）。
+	browserRelay *BrowserRelay
 	pendingCount   func(deviceID string) int
 	acceptOpts     *websocket.AcceptOptions
 
@@ -116,6 +126,7 @@ func NewGateway(opts GatewayOptions) *Gateway {
 		handler:        opts.Handler,
 		pathQuery:      opts.PathQuery,
 		workspaceProxy: opts.WorkspaceProxy,
+		browserRelay:   opts.BrowserRelay,
 		pendingCount:   opts.PendingCount,
 		acceptOpts:     opts.AcceptOptions,
 		now:            time.Now,
@@ -451,6 +462,55 @@ func (g *Gateway) handleFrame(c *Conn, env Envelope) (fatal bool, err error) {
 		// 服→端方向的帧被端侧上行发送 → 协议误用
 		return false, apperr.New(apperr.CodeInternal, "该帧类型不应由端侧发送")
 
+	case MsgBrowserStream:
+		// 端→服：浏览器会话事件流（**单向、无应答**）。
+		//
+		// 与上面所有 result 帧的区别：它没有请求方，因此不查等待者、不配对 req_id。
+		// 直接交给 relay 按 session_id 路由到对应会话的 Hub。
+		//
+		// 注意：这里**绝不能**因为 relay 未装配就返回错误 —— 老服务端配置可能没有
+		// 浏览器会话能力，而端侧（新版本）仍会推流；返回错误会触发端侧断连重连风暴。
+		var sp BrowserStreamPayload
+		if dErr := env.Decode(&sp); dErr != nil {
+			// 单帧畸形：丢弃并继续（流式帧不值得因为一条坏帧断整条连接）。
+			g.log.Warn("浏览器流帧解析失败（已丢弃该帧）",
+				"device_id", c.DeviceID(), "err", dErr)
+			return false, nil
+		}
+		if g.browserRelay != nil {
+			g.browserRelay.DeliverStream(c.DeviceID(), sp)
+		}
+		return false, nil
+
+	case MsgBrowserSessionResult:
+		// 端→服：会话控制结果（req_id 配对投递）。
+		//
+		// 无等待者是**正常**情况（请求已超时被清理，端侧迟到应答）——
+		// 与 fs.list.result / workspace.invoke.result 同口径，不记 warn。
+		var res BrowserSessionResultPayload
+		if dErr := env.Decode(&res); dErr != nil {
+			return false, dErr
+		}
+		if g.browserRelay != nil {
+			g.browserRelay.DeliverSessionResult(env.ID, res)
+		}
+		return false, nil
+
+	case MsgBrowserInputResult:
+		// 端→服：输入注入结果（req_id 配对投递）。
+		var res BrowserInputResultPayload
+		if dErr := env.Decode(&res); dErr != nil {
+			return false, dErr
+		}
+		if g.browserRelay != nil {
+			g.browserRelay.DeliverInputResult(env.ID, res)
+		}
+		return false, nil
+
+	case MsgBrowserSession, MsgBrowserInput:
+		// 服→端方向的帧被端侧上行发送 → 协议误用
+		return false, apperr.New(apperr.CodeInternal, "该帧类型不应由端侧发送")
+
 	case MsgError:
 		// 端侧回报错误帧（无法产出业务应答时的通用拒绝通道）。
 		//
@@ -483,6 +543,19 @@ func (g *Gateway) handleFrame(c *Conn, env Envelope) (fatal bool, err error) {
 		}
 		if g.workspaceProxy != nil {
 			g.workspaceProxy.DeliverError(env.ID, ep.Code, ep.Message)
+		}
+		if g.browserRelay != nil {
+			// 浏览器会话的两个等待者池都要唤醒（同 reqID 全局唯一，只会命中其一）。
+			// 漏掉这一步会让「端侧毫秒级明确拒绝」被谎报成「端侧超时 15 秒」，
+			// 与本函数头注释描述的事故完全同型。
+			g.browserRelay.DeliverSessionResult(env.ID, BrowserSessionResultPayload{
+				OK:    false,
+				Error: nonEmpty(ep.Message, ep.Code),
+			})
+			g.browserRelay.DeliverInputResult(env.ID, BrowserInputResultPayload{
+				OK:    false,
+				Error: nonEmpty(ep.Message, ep.Code),
+			})
 		}
 		return ep.Fatal, nil
 	}

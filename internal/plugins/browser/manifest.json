@@ -61,6 +61,33 @@
       "executor": "any",
       "fallback_to_server": true,
       "risk": "write"
+    },
+    {
+      "name": "browser_open",
+      "description": "创建长驻浏览器调试会话（可被多端面板附着观测：实时画面 + console/network/elements/动作流水）。省略 host_device_id 则在服务端本地起浏览器；指定则在桌面端设备起",
+      "schema_json": {"type":"object","properties":{"url":{"type":"string","description":"初始页面 URL（http/https；省略则 about:blank）"},"host_device_id":{"type":"string","description":"可选：宿主设备 ID（省略 = 服务端本地）"}}},
+      "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
+      "risk": "write"
+    },
+    {
+      "name": "browser_attach",
+      "description": "附着到既有的浏览器调试会话（不会新起浏览器；会话不存在或已崩溃会明确报错，不静默新建）",
+      "schema_json": {"type":"object","properties":{"session_id":{"type":"string","description":"browser_open 返回的会话 ID"}},"required":["session_id"]},
+      "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
+      "risk": "readonly"
+    },
+    {
+      "name": "browser_close",
+      "description": "关闭浏览器调试会话并释放浏览器进程（幂等；会话已不存在视为已关闭）",
+      "schema_json": {"type":"object","properties":{"session_id":{"type":"string","description":"要关闭的会话 ID"}},"required":["session_id"]},
+      "tier": "on_demand",
+      "executor": "any",
+      "fallback_to_server": true,
+      "risk": "write"
     }
   ]
 }

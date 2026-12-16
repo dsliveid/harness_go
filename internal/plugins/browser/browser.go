@@ -41,6 +41,12 @@ func (p *plugin) Tools() []toolapi.Tool {
 		&kitToolAdapter{p: p, name: "browser_type", fn: invokeType},
 		&kitToolAdapter{p: p, name: "browser_scroll", fn: invokeScroll},
 		&kitToolAdapter{p: p, name: "browser_screenshot", fn: invokeScreenshot},
+		// 会话生命周期工具（多端可见的入口）：
+		// 与上面 6 个无状态动作工具并列而**互不影响** —— 既有 6 个的
+		// manifest 契约一字不改，保证 harness_desktop 同名实现不破。
+		&kitToolAdapter{p: p, name: "browser_open", fn: invokeOpen},
+		&kitToolAdapter{p: p, name: "browser_attach", fn: invokeAttach},
+		&kitToolAdapter{p: p, name: "browser_close", fn: invokeClose},
 	}
 }
 
