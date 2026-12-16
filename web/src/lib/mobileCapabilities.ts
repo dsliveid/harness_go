@@ -24,6 +24,19 @@ export interface MobileCapabilities {
   fileUpload: boolean
   /** 能否触发命令执行类操作（移动端为 false） */
   exec: boolean
+  /**
+   * 能否**接管**浏览器调试画面（点击/键盘注入）。
+   *
+   * 为什么单独加这一位而不是复用 `exec`：
+   * 二者语义不同 —— `exec` 管的是"命令执行类工具"，浏览器接管是"往远端页面注入输入"。
+   * 现在恰好都是 false，但将来若放开其一（例如允许移动端跑只读命令），
+   * 复用同一字段会导致另一条策略被连带改变，且改动点难以发现。
+   *
+   * 🔴 字段名必须与 harness_mobile/lib/features/webview/js_bridge.dart 的
+   * `kMobileCapabilities['browserControl']` **逐字一致**。写错名字不会报错，
+   * 只会静默回落宽松默认（true）→ 移动端又能接管，属最难发现的一类缺陷。
+   */
+  browserControl: boolean
 }
 
 /** 移动端注入到 window 上的对象形态（字段全部可选，缺失即视为「未注入」） */
@@ -41,6 +54,7 @@ const LOOSE_CAPABILITIES: MobileCapabilities = {
   createProject: true,
   fileUpload: true,
   exec: true,
+  browserControl: true,
 }
 
 /** 取 window.harnessMobile（SSR / 测试环境无 window 时安全返回 undefined） */
@@ -72,6 +86,7 @@ export function getMobileCapabilities(): MobileCapabilities {
     createProject: caps.createProject ?? true,
     fileUpload: caps.fileUpload ?? true,
     exec: caps.exec ?? true,
+    browserControl: caps.browserControl ?? true,
   }
 }
 
@@ -93,4 +108,18 @@ export function canUploadFiles(): boolean {
 /** 能否触发命令执行类操作（移动端壳内为 false） */
 export function canExec(): boolean {
   return getMobileCapabilities().exec
+}
+
+/**
+ * 能否**接管**浏览器调试画面（点击 / 键盘 / 滚动注入）。
+ *
+ * 移动端壳内为 false → 面板只展示画面与调试详情，不渲染任何接管控件。
+ *
+ * ⚠️ 与文件头同一纪律：这不是安全边界。真正的强制在服务端
+ * （`internal/api/browser_handler.go::isReadOnlyCaller` 对 input/创建/关闭返回 403）。
+ * 本函数的价值是**让 Web 端如实带上 `X-Browser-View: readonly` 头**，
+ * 否则服务端根本不知道调用方是只读端，403 永远不会触发。
+ */
+export function canControlBrowser(): boolean {
+  return getMobileCapabilities().browserControl
 }

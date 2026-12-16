@@ -1,10 +1,11 @@
-import { useEffect, useRef } from 'react'
+﻿import { useEffect, useRef } from 'react'
 import { Sparkles } from 'lucide-react'
 import { useUI } from '../stores/uiStore'
 import { useSessions } from '../stores/sessionStore'
 import { useSettings } from '../stores/settingsStore'
 import { useBreakpoint } from './useBreakpoint'
 import { Sidebar } from './Sidebar'
+import { BrowserEntry } from './BrowserEntry'
 import { TopBar } from './TopBar'
 import { ChatView } from '../features/chat/ChatView'
 import { MarketModal } from '../features/market/MarketPage'
@@ -163,6 +164,9 @@ export function AppShell() {
       <ScheduledModal />
       <MarketModal />
       <ArtifactsModal />
+      {/* 网页调试工作台（多端可见）：大尺寸浮层，不挤占对话区宽度。
+          入口用浮动按钮而非顶栏，避免改动 TopBar/uiStore 的枚举契约。 */}
+      <BrowserEntry />
       <ToastHost />
       {/* 契约三：客户端壳内的「返回宿主设置」浮标（纯浏览器不渲染）。 */}
       <HostSettingsFab />

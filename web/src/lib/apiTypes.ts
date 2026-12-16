@@ -774,6 +774,24 @@ export const API_PATHS = {
    */
   deviceTasks: '/api/v1/devices/tasks',
   /**
+   * 浏览器调试会话（多端可见；2026-12 方案 C 落地）。
+   *
+   * 与既有 browser_* 六个无状态动作工具的区别：这里管的是**长驻会话**，
+   * 面板据此附着观测（实时画面 + console/network/elements/动作流水）。
+   *
+   * 只读语义（移动端）：请求头 `X-Browser-View: readonly` 时，
+   * 注入输入、创建、关闭一律 403 —— **服务端强制**，前端隐藏按钮只是礼貌。
+   */
+  browserSessions: '/api/v1/browser/sessions',
+  /** 浏览器会话详情 / 关闭（DELETE 幂等）。 */
+  browserSession: '/api/v1/browser/sessions/{sid}',
+  /** 浏览器会话事件流（SSE：帧 + console + network + journal + state）。 */
+  browserSessionStream: '/api/v1/browser/sessions/{sid}/stream',
+  /** 注入输入（点击/输入/按键/滚动）：只读端被服务端强制拒绝。 */
+  browserSessionInput: '/api/v1/browser/sessions/{sid}/input',
+  /** 即时调试快照（非流式：面板切分页时按需拉一次）。 */
+  browserSessionSnapshot: '/api/v1/browser/sessions/{sid}/snapshot',
+  /**
    * 会话列表实时推送（SSE）：首帧 snapshot（全量会话）+ 增量 session.updated /
    * session.removed；**不续传**。
    *
