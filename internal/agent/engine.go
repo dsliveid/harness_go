@@ -524,7 +524,7 @@ func (e *Engine) loop(ctx context.Context, sdb SessionDB, req RunRequest, usage 
 		}
 	}()
 
-	history, err := e.loadHistory(ctx, sdb)
+	history, err := e.loadHistory(ctx, req.SessionID, sdb)
 	if err != nil {
 		return model.RunFailed, "", "history_load_failed", err.Error(), 0
 	}
@@ -567,11 +567,13 @@ func (e *Engine) loop(ctx context.Context, sdb SessionDB, req RunRequest, usage 
 
 		// 步数进度提示（每 StepNoticeEvery 步注入一次）：
 		// 让模型感知剩余预算与**已耗时**，在接近上限时主动收敛输出。
-		// 与中文思考锚定一起走 DynamicTail 通道（Builder 保证置尾到本轮 user 消息前），
+		// 走 DynamicTail 通道（Builder 保证置尾到本轮 user 消息前），
 		// **绝不进 system 稳定前缀**，否则每步变化的进度文本会击穿前缀缓存。
+		//
+		// 注：此处曾额外注入「中文思考锚定」（reasoningLanguageAnchor），2026-12 已移除。
+		// 语言只约束正文（与老版本 harness_mini 一致），不再强制思考通道的语言。
 		dynamicTail := joinTailSections(
 			stepNotice(step, maxSteps, e.deps.StepNoticeEvery, time.Duration(e.deps.Now()-runStartedAt)*time.Millisecond),
-			reasoningLanguageAnchor,
 		)
 
 		res := e.deps.Builder.Build(prompt.Input{
@@ -1695,27 +1697,6 @@ func (e *Engine) tryCompact(
 	return newHistory, true
 }
 
-// reasoningLanguageAnchor 思考过程的中文语言锚定（近端提示）。
-//
-// # 为什么需要这一层（2026-11 实测根因）
-//
-// 稳定前缀里的语言条款（sop/catalog.go 的 delivery_etiquette + agent-core.md）
-// 距离生成点很远，且工具续轮（Step≥2）不再带用户输入，模型在长上下文里
-// 极易漂回训练语料主语言（英文思考）。老版本同样不约束思考语言，但每轮
-// 有更强的近场中文语境；新版工具上下文英文密度高（schema / 参数名 / 工具名），
-// 漂移更明显。
-//
-// # 为什么走 DynamicTail 而不是 SystemBase（红线）
-//
-// DynamicTail 拼在本轮 user 消息前，是本轮唯一「必变」的段落（stepNotice 已在用），
-// 因此不额外破坏前缀缓存。若写进 SystemBase，会污染稳定前缀并击穿 KV 缓存命中。
-//
-// # 为什么每步都注入（含 Step 0）
-//
-// Step 0 有用户输入作近场锚，但工具续轮（Step≥2）没有；统一每步注入可让
-// 行为与步数无关，避免「第一轮中文、后续转英文」的分裂体验。
-const reasoningLanguageAnchor = "（系统提示：本轮思考过程请使用简体中文，不要切换成英文。）"
-
 // joinTailSections 拼接可变尾段（跳过空段，保序，以空行分隔）。
 //
 // 与 prompt.joinTails 同语义，但本函数留在 agent 包内：DynamicTail 的**内容决策**
@@ -1829,7 +1810,21 @@ func degradeDetails(actions []prompt.DegradeAction) []string {
 // 🚨 必须用 ListMessagesTail（取最近 N 条），不能用 ListMessages(0, N)：
 // 后者是 `seq > ? ORDER BY seq ASC`（取头）且被存储层 `limit>500→100` 防洪闸
 // 静默改写 → 引擎只看到最旧 100 条，跨 Run 续聊时"自己的最近几十步"全部丢失。
-func (e *Engine) loadHistory(ctx context.Context, sdb SessionDB) ([]llm.Message, error) {
+//
+// # 🚨 必须经过 Compactor.History（2026-12 缺陷修复，勿回退）
+//
+// 这是「压缩对模型真正生效」的**唯一出口**。缺陷经过：
+// 旧实现只做 ListMessagesTail + dropOrphanToolMessages，**从不读取
+// session_compactions**，而 ports.go 的 Compactor.History 契约白纸黑字写着
+// 「这是读取侧的唯一入口：只要经过它，已压缩区间被摘要替代这条语义就自动生效」。
+//
+// 于是出现了极隐蔽的双重失效：
+//   - 压缩在 tryCompact 成功的那一瞬确实改写 history，**当次 Run 内有效**；
+//   - 但下一个 Run 重新走 loadHistory → 又拿到全量原始历史 → 模型再次看到
+//     全部旧消息 → 水位回弹到压缩前。
+// 表现为：用户看到"压缩事件发了、记录也写库了"，但上下文占用毫无变化，
+// 且每个新 Run 都会重新摘要一遍（反复烧钱），session_compactions 成为死数据。
+func (e *Engine) loadHistory(ctx context.Context, sessionID string, sdb SessionDB) ([]llm.Message, error) {
 	msgs, err := sdb.ListMessagesTail(ctx, 1000)
 	if err != nil {
 		return nil, err
@@ -1838,11 +1833,25 @@ func (e *Engine) loadHistory(ctx context.Context, sdb SessionDB) ([]llm.Message,
 	for _, m := range msgs {
 		out = append(out, toLLMMessage(&m))
 	}
-	// 兼容历史脏数据：早期版本在 tool_calls 序列化失败时会丢掉 assistant 的声明，
-	// 却仍把 tool 结果落库，于是库里留下「tool_call_id 无人声明」的孤儿 tool 消息。
-	// 这类消息一旦被重放，上游必然 400（协议要求 tool 消息紧跟声明它的 assistant）。
-	// 已在写入侧修复（见 marshalToolCalls），但**老会话仍需在此过滤才能恢复可用**。
-	return dropOrphanToolMessages(out), nil
+	// ① 先清理历史脏数据，再叠加压缩摘要（顺序不可颠倒）。
+	// 理由：Compactor 为 nil 时（未启用压缩）也要走这一步，保证行为与改造前一致；
+	// 且摘要消息是 user 角色，不会被 dropOrphanToolMessages 误删。
+	out = dropOrphanToolMessages(out)
+
+	// ② 应用压缩记录：把已折叠区间替换为摘要。
+	//
+	// 失败一律**退回未压缩历史**（Compactor 契约第 1 条：压缩永不致命）。
+	// 宁可多花 token 也绝不能让会话因压缩读失败而无法继续 —— 这与
+	// compact.Service.LoadHistory 内部「读不到压缩记录就退回原始历史」同口径。
+	if e.deps.Compactor != nil {
+		// History 需要带 Seq 的原始消息做区间匹配，因此传 msgs 而非 out。
+		// 实现内部会重跑一遍 toLLM，故此处不做双重转换。
+		folded, herr := e.deps.Compactor.History(ctx, sessionID, msgs)
+		if herr == nil {
+			return folded, nil
+		}
+	}
+	return out, nil
 }
 
 // dropOrphanToolMessages 丢弃没有对应 assistant 声明的 tool 消息。

@@ -56,7 +56,17 @@ func buildCompactor(
 				return nil
 			}
 			// 会话 ID 透传给摘要请求：与正文轮同桶，网关缓存亲和才不会被打断。
-			return &service.LLMSummarizer{Provider: provider, Model: modelName, SessionID: sessionID}
+			//
+			// MaxTokens 显式下发（2026-12 修复）：不传时摘要器默认 2048，
+			// 对 reasoning 系模型而言**极易被思考过程吃光**——content 恒空、
+			// finish_reason=length，最终表现为「压缩总是被跳过（summary_empty）」。
+			// 摘要本身是廉价调用，4096 给思考留出空间，性价比远高于反复失败。
+			return &service.LLMSummarizer{
+				Provider:  provider,
+				Model:     modelName,
+				SessionID: sessionID,
+				MaxTokens: cfg.Compaction.SummaryMaxTokens,
+			}
 		},
 	}
 }

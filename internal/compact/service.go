@@ -50,8 +50,17 @@ const (
 	SkipReasonPlanEmpty = "plan_empty"
 	// SkipReasonSummaryFailed 摘要模型调用失败。
 	SkipReasonSummaryFailed = "summary_failed"
-	// SkipReasonSummaryEmpty 摘要模型返回空内容。
+	// SkipReasonSummaryEmpty 摘要模型返回空内容（且无任何可解释证据）。
 	SkipReasonSummaryEmpty = "summary_empty"
+	// SkipReasonSummaryReasoningOnly 摘要模型只产出思考内容、未落正文。
+	//
+	// 与 summary_empty 分开的**唯一理由**：处置方式不同。它意味着输出预算被
+	// 思考吃光或模型只思考不落笔，正确动作是「抬高 max_tokens / 换非 reasoning 模型」，
+	// 而 summary_empty 意味着 provider 真返回空（多半是上游异常）。
+	// 混在一个码里排障时只能靠翻日志猜，正是本轮修复的缺陷。
+	SkipReasonSummaryReasoningOnly = "summary_reasoning_only"
+	// SkipReasonSummaryTruncated 摘要输出预算耗尽（finish_reason=length）。
+	SkipReasonSummaryTruncated = "summary_truncated"
 	// SkipReasonTooLong 摘要不比原区间短，压缩无收益（拒绝写入更差的上下文）。
 	SkipReasonTooLong = "summary_too_long"
 	// SkipReasonCreateFailed 压缩记录落库失败。
@@ -173,12 +182,22 @@ func (s *Service) CompactIfNeeded(
 	prompt := BuildSummaryPrompt(plan.Messages)
 	summary, err := s.opts.Summarizer.Summarize(cctx, prompt)
 	if err != nil {
-		s.logWarn("生成摘要失败，跳过本次压缩", "err", err)
-		return Result{Skipped: true, SkipReason: SkipReasonSummaryFailed, Viewer: viewer}, nil
+		// 🚨 先尝试**细分**原因，未命中才落笼统的 summary_failed（2026-12 修复）
+		//
+		// 摘要器把「正文为空」的三种成因编码在错误文案里（见 service.LLMSummarizer）。
+		// 旧实现一律报 summary_failed，导致「思考吃光预算」与「上游真返回空」
+		// 在事件里长得一模一样，排障只能靠人肉翻日志。
+		// 这里按前缀映射为可等值匹配的原因码；映射不到才退回 summary_failed。
+		// 仍然**绝不向上抛**（压缩非致命契约不变）。
+		reason := skipReasonFromSummaryErr(err)
+		s.logWarn("生成摘要失败，跳过本次压缩", "err", err, "skip_reason", reason)
+		return Result{Skipped: true, SkipReason: reason, Viewer: viewer}, nil
 	}
 	summary = trimSummary(summary)
 	if summary == "" {
-		s.logWarn("摘要为空，跳过本次压缩")
+		// 摘要器本应对空正文返回带证据的错误；走到这里说明它返回了 ("", nil)。
+		// 保留原有兜底，但不静默：仍记 summary_empty，且带上 prompt 规模便于定位。
+		s.logWarn("摘要为空，跳过本次压缩", "prompt_tokens", estimateText(prompt))
 		return Result{Skipped: true, SkipReason: SkipReasonSummaryEmpty, Viewer: viewer}, nil
 	}
 	// 收益校验：摘要必须有实质性缩短，否则保留原样更优。
@@ -207,6 +226,49 @@ func (s *Service) CompactIfNeeded(
 		s.opts.OnCompacted(afterViewer, rec)
 	}
 	return Result{Compacted: true, Viewer: afterViewer, Record: rec}, nil
+}
+
+// 摘要错误的成因标记：摘要器实现方在错误文案里携带，compact 层据此细分原因码。
+//
+// 为什么用「错误文案里带稳定标记」而不是哨兵 error + errors.Is：
+//
+//	compact 是内核级纯逻辑，刻意不依赖任何具体模型实现；而具体摘要器
+//	（service.LLMSummarizer）已经依赖 compact。若把哨兵定义在 service，
+//	compact 就得反向 import service —— 形成循环依赖；若定义在 compact 又要求
+//	摘要器 wrap，则「压缩策略」与「模型调用」的边界会被错误类型绑死。
+//	选文案标记，双方都只依赖字符串常量（定义在 compact，service 引用），
+//	既无循环依赖也无文本重复，且与既有 isNoopCompactionError 的判定范式一致。
+const (
+	// SummaryErrMarkerReasoningOnly 正文缺失但产生了思考内容。
+	SummaryErrMarkerReasoningOnly = "summary_reasoning_only"
+	// SummaryErrMarkerTruncated 输出预算耗尽，正文被截断。
+	SummaryErrMarkerTruncated = "summary_truncated"
+	// SummaryErrMarkerEmpty provider 真的返回空正文。
+	SummaryErrMarkerEmpty = "summary_empty"
+)
+
+// skipReasonFromSummaryErr 把摘要器错误细分为可等值匹配的原因码。
+//
+// 顺序敏感：先判最有信息量的（仅思考 / 截断），最后才回落到笼统的 summary_failed。
+// 这不是「多此一举的细分」——三种成因的处置动作完全不同：
+//   - summary_reasoning_only → 抬高 max_tokens 或换非 reasoning 模型；
+//   - summary_truncated      → 抬高 max_tokens；
+//   - summary_failed         → 查上游/网络/鉴权（与压缩策略无关）。
+func skipReasonFromSummaryErr(err error) string {
+	if err == nil {
+		return SkipReasonSummaryFailed
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, SummaryErrMarkerReasoningOnly):
+		return SkipReasonSummaryReasoningOnly
+	case strings.Contains(msg, SummaryErrMarkerTruncated):
+		return SkipReasonSummaryTruncated
+	case strings.Contains(msg, SummaryErrMarkerEmpty):
+		return SkipReasonSummaryEmpty
+	default:
+		return SkipReasonSummaryFailed
+	}
 }
 
 // trimSummary 清理模型输出中的常见包装（代码块围栏、多余空行）。

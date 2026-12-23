@@ -201,6 +201,99 @@ func TestCompactSummarizerFailureDoesNotFailRun(t *testing.T) {
 	}
 }
 
+// TestSummarySkipReasonIsDifferentiated 空正文的成因必须被细分成不同原因码。
+//
+// 🚨 这条锁死的是 2026-12 的真实缺陷：`agent.compaction_skipped / summary_empty`
+// 出现在会话报错里，但「思考吃光输出预算」与「上游真返回空」被压成同一个码，
+// 排障时只能人肉翻日志猜。三者处置动作完全不同：
+//   - reasoning_only → 抬高 max_tokens 或换非 reasoning 模型；
+//   - truncated      → 抬高 max_tokens；
+//   - empty          → 查上游异常。
+//
+// 同时锁死契约：无论哪种成因，error 都**不得向上抛**（压缩是优化项）。
+func TestSummarySkipReasonIsDifferentiated(t *testing.T) {
+	cases := []struct {
+		name    string
+		errText string
+		want    string
+	}{
+		{
+			name:    "仅思考内容",
+			errText: "service: 摘要未落正文（" + SummaryErrMarkerReasoningOnly + "）仅产生思考内容，finish_reason=length",
+			want:    SkipReasonSummaryReasoningOnly,
+		},
+		{
+			name:    "输出预算耗尽",
+			errText: "service: 摘要输出被截断（" + SummaryErrMarkerTruncated + "）finish_reason=length",
+			want:    SkipReasonSummaryTruncated,
+		},
+		{
+			name:    "上游真空正文",
+			errText: "service: 摘要正文为空（" + SummaryErrMarkerEmpty + "）finish_reason=stop",
+			want:    SkipReasonSummaryEmpty,
+		},
+		{
+			name:    "无法归类时回落 summary_failed",
+			errText: "service: 摘要请求失败: connection reset",
+			want:    SkipReasonSummaryFailed,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st := &memStore{}
+			svc, err := New(Options{
+				Store: st,
+				Summarizer: SummarizerFunc(func(context.Context, string) (string, error) {
+					return "", errors.New(c.errText)
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msgs := []model.Message{
+				msg(1, model.RoleUser, strings.Repeat("历史内容", 300)),
+				msg(2, model.RoleAssistant, strings.Repeat("历史回复", 300)),
+			}
+			res, err := svc.CompactIfNeeded(context.Background(), 900, 1000, msgs, false)
+			if err != nil {
+				t.Fatalf("摘要失败绝不能向上抛（压缩非致命契约）: %v", err)
+			}
+			if res.SkipReason != c.want {
+				t.Errorf("SkipReason 期望 %q，得到 %q", c.want, res.SkipReason)
+			}
+			if res.Compacted {
+				t.Error("摘要失败时不得报告已压缩")
+			}
+			if len(st.records) != 0 {
+				t.Error("摘要失败时不得落库")
+			}
+		})
+	}
+}
+
+// TestSummaryEmptyWithoutErrKeepsLegacyReason 摘要器返回 ("", nil) 时仍记 summary_empty。
+//
+// 摘要器本应对空正文返回带证据的错误，但接口允许多种实现（纯规则实现、
+// 测试桩等）。这里的兜底不能丢：一旦返回空串且无错误，仍须留下原因码而不是
+// 静默跳过，否则又回到「压缩没生效但毫无痕迹」的老问题。
+func TestSummaryEmptyWithoutErrKeepsLegacyReason(t *testing.T) {
+	svc, st := newSvc(t, "")
+	msgs := []model.Message{
+		msg(1, model.RoleUser, strings.Repeat("历史内容", 300)),
+		msg(2, model.RoleAssistant, strings.Repeat("历史回复", 300)),
+	}
+	res, err := svc.CompactIfNeeded(context.Background(), 900, 1000, msgs, false)
+	if err != nil {
+		t.Fatalf("不应报错: %v", err)
+	}
+	if res.SkipReason != SkipReasonSummaryEmpty {
+		t.Errorf("期望 %q，得到 %q", SkipReasonSummaryEmpty, res.SkipReason)
+	}
+	if len(st.records) != 0 {
+		t.Error("空摘要不得落库")
+	}
+}
+
 // TestCompactRespectsExistingBoundary 已压缩的部分不得再次压缩。
 func TestCompactRespectsExistingBoundary(t *testing.T) {
 	svc, st := newSvc(t, "摘要")

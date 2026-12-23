@@ -169,7 +169,7 @@ func TestLoadHistoryDropsOrphans(t *testing.T) {
 		{Seq: 4, Role: model.RoleTool, Content: "参数不合法", ToolCallID: "call_96ead1384"},
 	}
 	e := &Engine{}
-	got, err := e.loadHistory(t.Context(), f)
+	got, err := e.loadHistory(t.Context(), "s1", f)
 	if err != nil {
 		t.Fatalf("loadHistory 失败: %v", err)
 	}

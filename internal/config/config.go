@@ -194,7 +194,20 @@ type BudgetConfig struct {
 // 该默认值已于 2026-11 改为 131072，见 Default()）。
 type CompactionConfig struct {
 	// MaxContextTokens 模型上下文窗口上限（token）。压缩水位取它的 80%。
+	//
+	// 🚨 必须填**当前模型的真实窗口**，否则与前端仪表的百分比永远对不上：
+	// Web 端 `DEFAULT_CONTEXT_LIMIT` 兜底分母是 1,000,000（因为 ProviderDTO
+	// 只下发模型 id 列表、不含 per-model 窗口），若这里填保守的 65536，
+	// 同一时刻会出现「UI 显示 8.8%、服务端判定已到水位」的荒谬并存。
 	MaxContextTokens int `yaml:"max_context_tokens"`
+	// SummaryMaxTokens 摘要调用的输出上限（token）。<=0 时用实现默认值 4096。
+	//
+	// 为什么必须是独立可配项（2026-12 缺陷修复）：
+	// reasoning 系模型会**先花输出预算思考**。上限太小时思考吃光预算，
+	// content 恒空、finish_reason=length，压缩就被反复跳过（summary_empty /
+	// summary_reasoning_only）且看起来毫无原因。摘要是个廉价调用，
+	// 给它足够的输出空间远比反复失败更划算。
+	SummaryMaxTokens int `yaml:"summary_max_tokens"`
 	// Enabled 是否启用压缩。默认 true。
 	Enabled bool `yaml:"enabled"`
 }
@@ -442,6 +455,9 @@ func Default() Config {
 			// 65536：覆盖主流长上下文模型（DeepSeek/Claude 等）的保守下限。
 			// 刻意**不设 0**——0 会让压缩整体跳过，重演「机制存在但不生效」。
 			MaxContextTokens: 65536,
+			// 4096：reasoning 系模型会先花输出预算思考。2048 常被思考吃光后
+			// content 恒空（表现为「压缩总是被跳过」），故默认抬到 4096。
+			SummaryMaxTokens: 4096,
 			Enabled:          true,
 		},
 		SOP: SOPConfig{

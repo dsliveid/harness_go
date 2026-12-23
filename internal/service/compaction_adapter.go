@@ -141,13 +141,26 @@ var _ compact.Summarizer = (*LLMSummarizer)(nil)
 // Summarize 实现 compact.Summarizer。
 //
 // 只取正文增量，忽略 reasoning：思考过程对摘要没有价值，却会占满输出预算。
+//
+// # 为什么必须记录 reasoning 与 finish_reason（2026-12 缺陷修复）
+//
+// 旧实现把 reasoning 完全丢弃、也不看 finish_reason，于是「正文为空」只有一种
+// 解释——「模型没输出」。实际上它至少有三类成因，且处置方式完全不同：
+//   - 思考过程吃光了输出预算：content 恒空、reasoning 长篇、finish_reason=length；
+//   - 模型只思考不落笔（部分 reasoning 模型在指令含「结构化输出」时的已知行为）；
+//   - provider 真的返回空。
+//
+// 无法区分它们，压缩就会反复以同一个笼统原因 `summary_empty` 失败且无从下手。
+// 因此这里把「有无 reasoning / 结束原因」编码进**错误文案**，由 compact 层
+// 按文案前缀映射为细分原因码（沿用该包既有的「按 Error() 文本比较」约定，
+// 不引入跨包哨兵错误类型）。
 func (s *LLMSummarizer) Summarize(ctx context.Context, prompt string) (string, error) {
 	if s.Provider == nil {
 		return "", fmt.Errorf("service: 摘要器缺少 provider")
 	}
 	maxTokens := s.MaxTokens
 	if maxTokens <= 0 {
-		maxTokens = 2048
+		maxTokens = defaultSummaryMaxTokens
 	}
 	stream, err := s.Provider.ChatStream(ctx, llm.ChatRequest{
 		Model:     s.Model,
@@ -163,6 +176,10 @@ func (s *LLMSummarizer) Summarize(ctx context.Context, prompt string) (string, e
 	defer stream.Close()
 
 	var b strings.Builder
+	// reasoning 单独累积：既不混入正文（会污染摘要），也不直接丢弃
+	// （空正文时它是判断「思考吃光预算」的唯一证据）。
+	var reasoning strings.Builder
+	finishReason := ""
 	for {
 		chunk, err := stream.Recv()
 		if err == io.EOF {
@@ -179,6 +196,45 @@ func (s *LLMSummarizer) Summarize(ctx context.Context, prompt string) (string, e
 		if chunk.Delta != "" {
 			b.WriteString(chunk.Delta)
 		}
+		if chunk.Reasoning != "" {
+			reasoning.WriteString(chunk.Reasoning)
+		}
+		if chunk.FinishReason != "" {
+			finishReason = chunk.FinishReason
+		}
+	}
+	if b.Len() == 0 {
+		// 空正文必须**带证据**返回错误，而不是返回 ("", nil) 让上层猜。
+		// 标记取自 compact 包常量（单一真源，见 compact.SummaryErrMarker*），
+		// 避免两个包各写一份字符串后悄悄漂移。
+		switch {
+		case reasoning.Len() > 0:
+			return "", fmt.Errorf("service: 摘要未落正文（%s）仅产生思考内容，finish_reason=%s，思考 %d 字符",
+				compact.SummaryErrMarkerReasoningOnly, orNone(finishReason), reasoning.Len())
+		case finishReason == "length":
+			return "", fmt.Errorf("service: 摘要输出被截断（%s）finish_reason=length，max_tokens=%d",
+				compact.SummaryErrMarkerTruncated, maxTokens)
+		default:
+			return "", fmt.Errorf("service: 摘要正文为空（%s）finish_reason=%s",
+				compact.SummaryErrMarkerEmpty, orNone(finishReason))
+		}
 	}
 	return b.String(), nil
+}
+
+// defaultSummaryMaxTokens 摘要输出上限默认值。
+//
+// 为什么是 4096 而不是 2048（2026-12 缺陷修复）：
+// 摘要 prompt 只要求 ≤800 字，看似 2048 足够；但 reasoning 系模型会**先花
+// 输出预算思考**，2048 极易被思考吃光后正文为空 —— 这正是
+// `agent.compaction_skipped / summary_empty` 的真实成因之一。
+// 摘要本身是廉价调用，把上限抬到 4096 换来「思考留够空间」，性价比极高。
+const defaultSummaryMaxTokens = 4096
+
+// orNone 空值展示为 none，避免错误文案里出现空洞的 "finish_reason="。
+func orNone(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
 }

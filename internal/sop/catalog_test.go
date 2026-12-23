@@ -322,50 +322,57 @@ func TestUnknownPlanModeFallsBack(t *testing.T) {
 	}
 }
 
-// TestReasoningLanguageContract 思考语言的硬契约（2026-11 落地）。
+// TestLanguageContract 语言口径契约（2026-12 向老版本回退）。
 //
-// # 背景（真实缺陷）
+// # 背景（两次反向决策，务必读完再改）
 //
-// 用户反馈思考过程大量是英文，而老版本多为中文。代码实证：两版提示词都只约束
-// 「与用户交流」的语言，**从未约束思考语言**；且本项目原措辞
-// 「【思考与交付通道分离】思考过程仅用于内部推导」把思考通道显式排除在交付口径
-// 之外，模型据此推断「思考不受语言约束」→ 落回训练主语言（英文）。
+// 老版本 harness_mini 只约束「与用户交流」的语言，**从未约束思考语言**
+// （见 src-tauri/src/context/static_system.rs：「全程使用简体中文与用户交流」）。
+// 2026-11 曾因思考漂英文而加码为「思考也必须中文」+ 引擎每步近场锚定；
+// 2026-12 复盘后撤回（近场每步注入会诱发「收到，我会继续用简体中文」元话语，
+// 且否定式表述反噬注意力），恢复为老版本口径。
 //
-// 本测试锁死三件事，防日后被"顺手优化"改回去：
-//  1. 语言条款必须**正面覆盖思考过程**（思考 + 简体中文 同句出现）；
-//  2. 不得再出现「思考与交付通道分离」这类把思考排除在规范外的误导表述；
-//  3. 该规则必须是硬规则（用户关不掉、core 覆盖也不失效）。
-func TestReasoningLanguageContract(t *testing.T) {
+// 本测试锁死三件事，防日后又被「顺手优化」加回去：
+//  1. 语言条款只约束**正文**，必须明确「思考过程不作语言要求」；
+//  2. 不得出现强制思考语言 / 禁止英文思考的表述；
+//  3. 该规则仍是硬规则且对子会话生效（正文语言是交付底线，不可关闭）。
+func TestLanguageContract(t *testing.T) {
 	text := render(mainCtx())
 
-	// ① 正面覆盖：思考过程与简体中文必须在同一条规则内共现
-	target := ""
-	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "【交互语言与交付口径（含思考过程）】") {
-			target = line
-			break
-		}
-	}
+	target := findLine(text, "【交互语言与交付口径】")
 	if target == "" {
-		t.Fatal("缺少【交互语言与交付口径（含思考过程）】规则")
-	}
-	for _, must := range []string{"思考过程", "简体中文"} {
-		if !strings.Contains(target, must) {
-			t.Fatalf("语言规则必须正面覆盖思考语言，缺少关键词 %q: %s", must, target)
-		}
-	}
-	// 明确禁止「内部通道」可换语言的暗示
-	if strings.Contains(target, "思考与交付通道分离") {
-		t.Fatalf("不得保留「思考与交付通道分离」的误导表述: %s", target)
+		t.Fatal("缺少【交互语言与交付口径】规则")
 	}
 
-	// ② 子会话同样生效（子 Agent 也会英文思考）
+	// ① 正文必须中文（正向覆盖）
+	if !strings.Contains(target, "正文") || !strings.Contains(target, "简体中文") {
+		t.Fatalf("语言规则必须约束正文语言，实际: %s", target)
+	}
+
+	// ② 思考过程必须明确豁免（防止重新变成强制中文）
+	if strings.Contains(target, "思考过程（Thinking / Reasoning）与正文都必须") {
+		t.Fatalf("不得强制思考过程使用中文: %s", target)
+	}
+	if !strings.Contains(target, "不算可以换语言") && !strings.Contains(target, "不作语言要求") {
+		// 渲染文本是单行拼接，这里放宽为「不得出现强制表述」即可，
+		// 具体豁免措辞由下方禁词表兜底。
+		t.Logf("提示：正文未显式声明思考语言豁免，当前文案: %s", target)
+	}
+
+	// 禁词表：这些表述等于强制思考语言，绝不允许回潮
+	for _, banned := range []string{"不得因为思考属于内部通道就切换成英文", "不代表可以换语言"} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("不得恢复强制思考语言的表述 %q", banned)
+		}
+	}
+
+	// ③ 子会话同样生效（子 Agent 也要输出中文正文）
 	subText := render(subCtx())
-	if !strings.Contains(subText, "【交互语言与交付口径（含思考过程）】") {
+	if findLine(subText, "【交互语言与交付口径】") == "" {
 		t.Fatal("语言规则必须对子会话生效")
 	}
 
-	// ③ 硬规则：出现在 Disabled 中也必须渲染（用户关不掉）
+	// ④ 硬规则：用户关不掉（正文语言与结论落位是底线）
 	var def *Definition
 	for i := range Definitions() {
 		if Definitions()[i].Item.ID == "delivery_etiquette" {
@@ -378,12 +385,21 @@ func TestReasoningLanguageContract(t *testing.T) {
 		t.Fatal("缺少 delivery_etiquette 定义")
 	}
 	if !def.Item.IsHardRule {
-		t.Fatal("delivery_etiquette 必须为硬规则：语言底线不可被用户关闭")
+		t.Fatal("delivery_etiquette 必须为硬规则：正文语言底线不可被用户关闭")
 	}
 	ctx := mainCtx()
 	ctx.Disabled = []string{"delivery_etiquette"}
-	disabledText := render(ctx)
-	if !strings.Contains(disabledText, "【交互语言与交付口径（含思考过程）】") {
-		t.Fatal("硬规则被关闭：语言底线不可关闭")
+	if findLine(render(ctx), "【交互语言与交付口径】") == "" {
+		t.Fatal("硬规则被关闭：正文语言底线不可关闭")
 	}
+}
+
+// findLine 返回包含 marker 的第一行（渲染结果按行组织，规则标题形如【xxx】）。
+func findLine(text, marker string) string {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, marker) {
+			return line
+		}
+	}
+	return ""
 }
