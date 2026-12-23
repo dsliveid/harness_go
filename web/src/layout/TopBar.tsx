@@ -1,5 +1,5 @@
 ﻿import { useEffect, useRef, useState } from 'react'
-import { PanelLeft, PanelLeftClose, Lock, Unlock, Moon, Sun, Settings, Bot, ChevronDown, Folder, LogOut, KeyRound } from 'lucide-react'
+import { PanelLeft, PanelLeftClose, Lock, Unlock, Moon, Sun, Settings, Bot, ChevronDown, Folder, LogOut, KeyRound, Globe, Monitor } from 'lucide-react'
 import { useSessions } from '../stores/sessionStore'
 import { useUI } from '../stores/uiStore'
 import { useSettings } from '../stores/settingsStore'
@@ -11,14 +11,16 @@ import type { AccessMode } from '../types'
 
 export function TopBar() {
   const { sessions, currentId, setAccessMode, setModel, workspaces, activeWorkspaceId } = useSessions()
-  const { setSettings, theme, toggleTheme, sidebarOpen, toggleSidebar, toast } = useUI()
+  const { setSettings, theme, toggleTheme, sidebarOpen, toggleSidebar, toast, setBrowser } = useUI()
   const { user, loggedInAt, expiresAt, logout } = useAuth()
   // 厂商列表以主库为唯一真源（settingsStore.loadProviders 从服务端拉取）——
   // 不要在前端内置任何厂商/模型清单，否则选中项不在列表里会导致选择器显示空白。
   const providers = useSettings((st) => st.settings.providers)
   const [accountOpen, setAccountOpen] = useState(false)
   const [pwdOpen, setPwdOpen] = useState(false)
+  const [toolsOpen, setToolsOpen] = useState(false)
   const accountRef = useRef<HTMLDivElement>(null)
+  const toolsRef = useRef<HTMLDivElement>(null)
   const s = sessions.find((x) => x.id === currentId)
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId)
 
@@ -30,6 +32,16 @@ export function TopBar() {
     window.addEventListener('mousedown', onDown)
     return () => window.removeEventListener('mousedown', onDown)
   }, [accountOpen])
+
+  // 设置下拉：与账户菜单同构的点外关闭（复用同一套交互，避免两个浮层互相压制）
+  useEffect(() => {
+    if (!toolsOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (toolsRef.current && !toolsRef.current.contains(e.target as Node)) setToolsOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [toolsOpen])
 
   const fmtTime = (t?: number | null) =>
     t ? new Date(t).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—'
@@ -165,10 +177,55 @@ export function TopBar() {
           {theme === 'dark' ? <Moon size={15} /> : <Sun size={15} />}
         </IconButton>
       </div>
-      <IconButton onClick={() => setSettings(true)} title="程序设置" ariaLabel="打开设置">
-        <Settings size={15} />
-      </IconButton>
+      {/* 右上角设置下拉：原齿轮按钮的直接打开设置改为下拉，
+          收纳「网页调试 / 虚拟桌面 / 程序设置」三项。
+          虚拟桌面目前只做入口占位，功能未实现（禁用态 + 提示，绝不渲染成点了没反应的假按钮）。 */}
+      <div className="relative flex items-center" ref={toolsRef}>
+        <IconButton
+          onClick={() => setToolsOpen((v) => !v)}
+          title="更多工具与设置"
+          ariaLabel="更多工具与设置"
+          active={toolsOpen}
+        >
+          <Settings size={15} />
+        </IconButton>
 
+        {toolsOpen && (
+          <div className="absolute right-0 top-full mt-1.5 z-40 w-52 rounded-xl border border-edge bg-panel shadow-modal p-1.5 fade-in">
+            <button
+              type="button"
+              onClick={() => { setToolsOpen(false); setBrowser(true) }}
+              className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-inkdim hover:bg-panel2 hover:text-ink transition-colors text-left"
+            >
+              <Globe size={13} className="shrink-0" />
+              <span>网页调试</span>
+            </button>
+
+            {/* 虚拟桌面：功能未实现，按钮占位但明确禁用（title 说明原因，避免"点了没反应"） */}
+            <button
+              type="button"
+              disabled
+              title="虚拟桌面：功能开发中，暂不可用"
+              className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-inkfaint opacity-50 cursor-not-allowed text-left"
+            >
+              <Monitor size={13} className="shrink-0" />
+              <span>虚拟桌面</span>
+              <span className="ml-auto text-[10px] font-mono">待实现</span>
+            </button>
+
+            <div className="my-1 h-px bg-edge/60" />
+
+            <button
+              type="button"
+              onClick={() => { setToolsOpen(false); setSettings(true) }}
+              className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-inkdim hover:bg-panel2 hover:text-ink transition-colors text-left"
+            >
+              <Settings size={13} className="shrink-0" />
+              <span>程序设置</span>
+            </button>
+          </div>
+        )}
+      </div>
       {/* 账户菜单：账号密码登录态与退出 */}
       <div className="relative flex items-center" ref={accountRef}>
         <button

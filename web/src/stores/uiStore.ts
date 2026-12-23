@@ -17,6 +17,8 @@ interface UIState {
   /** 制品管理弹窗（工具分发发布侧：可发布制品目录 + 设备差量 + 下载） */
   artifactsOpen: boolean
   settingsOpen: boolean
+  /** 网页调试工作台弹窗（入口在顶栏设置下拉，不再用右下角浮动按钮） */
+  browserOpen: boolean
   advancedOpen: boolean
   advancedTab: 'workspace' | 'archive' | 'data' | 'theme'
   settingsTab: 'models' | 'network' | 'devices' | 'sop' | 'webhooks' | 'tokenstats' | 'llmLogs' | 'logs'
@@ -46,6 +48,8 @@ interface UIState {
   setSidebar: (v: boolean) => void
   setAdvanced: (open: boolean, tab?: UIState['advancedTab']) => void
   setSettings: (open: boolean, tab?: UIState['settingsTab']) => void
+  /** 网页调试工作台弹窗开合 */
+  setBrowser: (open: boolean) => void
   setPanel: (p: SidePanel) => void
   /** 打开子进程对话详情浮窗（执行过程卡片入口，无返回列表） */
   setSubagent: (id: string) => void
@@ -74,6 +78,7 @@ export const useUI = create<UIState>((set, get) => ({
   pluginsOpen: false,
   artifactsOpen: false,
   settingsOpen: false,
+  browserOpen: false,
   advancedOpen: false,
   advancedTab: 'workspace',
   settingsTab: 'models',
@@ -88,6 +93,7 @@ export const useUI = create<UIState>((set, get) => ({
   setScheduled: (scheduledOpen) => set({ scheduledOpen }),
   setPlugins: (pluginsOpen) => set({ pluginsOpen }),
   setArtifacts: (artifactsOpen) => set({ artifactsOpen }),
+  setBrowser: (browserOpen) => set({ browserOpen }),
   setSidebar: (sidebarOpen) => set({ sidebarOpen }),
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setAdvanced: (advancedOpen, advancedTab) =>

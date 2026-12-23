@@ -149,7 +149,38 @@ export type StreamEvent =
    * 且 chatStore 要在收口前**先重拉消息**补上中止前已落库的内容。
    */
   | { type: 'cancelled'; reason: string; message: string }
-  | { type: 'error'; code: string; message: string }
+  /**
+   * error 事件。
+   *
+   * 🚨 `scope` 必须透传（2026-12 缺陷修复，勿再丢弃）：
+   * 服务端有一部分「非致命留痕」也走 error 事件（例如
+   * `scope=compaction / code=agent.compaction_skipped`，见 engine.go 的
+   * 「压缩绝不能中断 Run」注释）。它们与「Run 真的失败」共用一个事件类型，
+   * 唯一区分依据就是 scope。旧实现只取 code/message 而把 scope 丢掉，
+   * 导致压缩跳过被上层当成 Run 失败（红色 toast + 强行收口运行态）。
+   * 空串归一为 undefined，保持既有「无 scope = 无附加语义」的判定口径。
+   */
+  | { type: 'error'; code: string; message: string; scope?: string }
+  /**
+   * 上下文压缩事件（scope=compaction 的 error 事件归一后的专属形态）。
+   *
+   * 为什么单独立一个变体而不是继续塞进 error：
+   * 压缩与 Run 终态**正交**（可能出现在任意 step 之间），既是「非致命」，
+   * 又需要在消息流里作为**一条时间线事件**呈现（"此刻折叠了哪些历史"）。
+   * 混在 error 里会诱导上层继续用「失败」语义处理它 —— 那正是历史缺陷。
+   */
+  | {
+      type: 'compacted'
+      /** 已折叠区间的起止 seq（用于文案与排障） */
+      startSeq: number
+      endSeq: number
+      /** 被折叠的消息条数 */
+      replacedMessages: number
+      /** 估算节省的 token */
+      savedTokens: number
+      /** 服务端生成的中文说明（可直接展示） */
+      message: string
+    }
 
 /** 审批决策（与后端 approval 端点取值一致） */
 export type Decision = 'allow_once' | 'allow_session' | 'deny'
@@ -1386,8 +1417,30 @@ function mapSseToStreamEvent(type: string, data: string): StreamEvent | null {
       }
       return null
     }
-    case 'error':
-      return { type: 'error', code: String(payload.code ?? 'error'), message: String(payload.message ?? '') }
+    case 'error': {
+      const scope = String(payload.scope ?? '')
+      // 压缩**成功**事件归一为专属变体（compacted），交给消息流渲染成一条
+      // 时间线提示。压缩跳过（compaction_skipped）仍走 error+scope，
+      // 由 chatStore 静默丢弃——用户不需要知道"这次没压成"。
+      if (scope === 'compaction' && String(payload.code ?? '') === 'agent.context_compacted') {
+        return {
+          type: 'compacted',
+          startSeq: Number(payload.start_seq ?? 0),
+          endSeq: Number(payload.end_seq ?? 0),
+          replacedMessages: Number(payload.replaced_messages ?? 0),
+          savedTokens: Number(payload.saved_tokens ?? 0),
+          message: String(payload.message ?? '已折叠历史为摘要'),
+        }
+      }
+      // scope 透传（见 StreamEvent.error 的注释）：非致命留痕（压缩跳过等）
+      // 与真正的 Run 失败共用 error 事件，上层必须靠 scope 才能区分。
+      return {
+        type: 'error',
+        code: String(payload.code ?? 'error'),
+        message: String(payload.message ?? ''),
+        ...(scope ? { scope } : {}),
+      }
+    }
     default:
       return null
   }

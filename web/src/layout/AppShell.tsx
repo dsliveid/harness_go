@@ -5,7 +5,7 @@ import { useSessions } from '../stores/sessionStore'
 import { useSettings } from '../stores/settingsStore'
 import { useBreakpoint } from './useBreakpoint'
 import { Sidebar } from './Sidebar'
-import { BrowserEntry } from './BrowserEntry'
+import { BrowserModal } from '../features/browser/BrowserModal'
 import { TopBar } from './TopBar'
 import { ChatView } from '../features/chat/ChatView'
 import { MarketModal } from '../features/market/MarketPage'
@@ -40,7 +40,7 @@ function UpdateBanner() {
 
 export function AppShell() {
   useBreakpoint()
-  const { breakpoint, sidebarOpen, setSidebar, theme, panel } = useUI()
+  const { breakpoint, sidebarOpen, setSidebar, theme, panel, browserOpen, setBrowser } = useUI()
   const loadSessions = useSessions((s) => s.load)
   const loadProjects = useSessions((s) => s.loadProjects)
   const loadProviders = useSettings((s) => s.loadProviders)
@@ -165,8 +165,8 @@ export function AppShell() {
       <MarketModal />
       <ArtifactsModal />
       {/* 网页调试工作台（多端可见）：大尺寸浮层，不挤占对话区宽度。
-          入口用浮动按钮而非顶栏，避免改动 TopBar/uiStore 的枚举契约。 */}
-      <BrowserEntry />
+          入口已迁到顶栏右上角设置下拉（网页调试），不再用右下角浮动按钮。 */}
+      <BrowserModal open={browserOpen} onClose={() => setBrowser(false)} />
       <ToastHost />
       {/* 契约三：客户端壳内的「返回宿主设置」浮标（纯浏览器不渲染）。 */}
       <HostSettingsFab />

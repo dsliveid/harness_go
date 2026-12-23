@@ -7,6 +7,7 @@ import {
   Archive, Trash2, FolderKanban, CalendarClock, Blocks, SquarePen, Package, ClipboardList
 } from 'lucide-react'
 import { useSessions, wsOfProject, wsOfSession } from '../stores/sessionStore'
+import { resolveNewSessionProjectId } from './newSessionProject'
 import { useUI } from '../stores/uiStore'
 import { useSchedule } from '../stores/scheduleStore'
 import { Button, cn } from '../components/ui'
@@ -82,6 +83,20 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const looseExpanded = Boolean(showAllSessions.__loose__)
   const looseVisible = looseExpanded ? looseSessions : looseSessions.slice(0, SESSION_PREVIEW)
   const looseHidden = Math.max(0, looseSessions.length - SESSION_PREVIEW)
+
+  // 顶部「新建对话」的归属项目（对齐老版本 harness_mini 口径）：
+  // 当前选中的对话若属于某个项目，则新建对话也创建到同一个项目里；
+  // 选中的是纯对话（或没有选中）时，仍落「纯对话」组 —— 行为与改动前一致。
+  // 推导规则（含跨工作空间 / 悬空 projectId 两道防御）见 resolveNewSessionProjectId，已单测覆盖。
+  const newSessionProjectId = resolveNewSessionProjectId({
+    currentId,
+    sessions,
+    projects,
+    activeWorkspaceId,
+  })
+  const newSessionProject = newSessionProjectId
+    ? wsProjects.find((p) => p.id === newSessionProjectId)
+    : undefined
 
   const go = (fn: () => void) => { fn(); onNavigate?.() }
   /** 选中/新建会话：对话区常驻，无需切换页面（仅关闭移动端抽屉） */
@@ -233,7 +248,9 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           icon={<SquarePen size={13} />}
           label="新建对话"
           active={false}
-          onClick={() => goChat(() => create())}
+          tag={newSessionProject ? '项目内' : undefined}
+          titleHint={newSessionProject ? `在项目「${newSessionProject.name}」内新建对话` : '新建纯对话（不归属项目）'}
+          onClick={() => goChat(() => create(newSessionProjectId))}
         />
         <NavRow
           icon={<CalendarClock size={13} />}
@@ -474,17 +491,21 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   )
 }
 
-function NavRow({ icon, label, active, badge, onClick }: {
+function NavRow({ icon, label, active, badge, tag, titleHint, onClick }: {
   icon: React.ReactNode
   label: string
   active: boolean
   badge?: string
+  /** 右侧小标签（如「项目内」）：纯数字走 badge，文字标签走 tag（等宽数字字体不适合中文） */
+  tag?: string
+  /** 悬停提示：缺省用 label（顶部「新建对话」需按归属项目给出不同文案） */
+  titleHint?: string
   onClick: () => void
 }) {
   return (
     <button
       onClick={onClick}
-      title={label}
+      title={titleHint ?? label}
       className={cn(
         'w-full h-8 flex items-center gap-2 px-2.5 rounded-lg text-[12.5px] transition-all duration-150 select-none',
         active
@@ -494,6 +515,11 @@ function NavRow({ icon, label, active, badge, onClick }: {
     >
       <span className={cn('shrink-0', active ? 'text-accent' : 'text-inkfaint')}>{icon}</span>
       <span className="flex-1 text-left truncate">{label}</span>
+      {tag && (
+        <span className="shrink-0 rounded bg-accent/10 px-1 py-px text-[10px] leading-tight text-accent">
+          {tag}
+        </span>
+      )}
       {badge && <span className="font-mono text-[10px] text-inkfaint">{badge}</span>}
     </button>
   )

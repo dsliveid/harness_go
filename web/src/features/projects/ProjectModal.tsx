@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { FileText, Shield, FolderGit2, ShieldAlert, Settings, Zap, Folder, Database, FolderSearch } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { FileText, Shield, FolderGit2, ShieldAlert, Settings, Zap, Folder, Database, FolderSearch, List, FileCode } from 'lucide-react'
 import type { DataScope, DataScopeMode, PlanMode, Project } from '../../types'
 import { Button, Modal, Tabs, cn, inputCls } from '../../components/ui'
 import { MarkdownLite } from '../../components/MarkdownLite'
@@ -8,6 +8,13 @@ import { projectDirHost, type ProjectDirHostPlan } from '../../lib/workspaceHost
 import { DATA_MODE_META, DATA_SCOPES } from '../../lib/dataScopes'
 import { useSessions, wsOfProject } from '../../stores/sessionStore'
 import { useUI } from '../../stores/uiStore'
+import {
+  LINKS_TEXT_TEMPLATE,
+  linkChangeSummary,
+  parseLinks,
+  planLinkSync,
+  serializeLinks,
+} from '../../lib/projectLinks'
 
 type Tab = 'constraints' | 'policy' | 'links' | 'approvals' | 'data'
 
@@ -24,11 +31,18 @@ function estimateTokens(s: string): number {
 
 const normPath = (p: string) => p.trim().replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
 
+/** 分段切换按钮样式（项目约束「编辑/预览」与关联项目「可视化/文本」共用，避免两处样式漂移） */
+const modeBtnCls = (active: boolean) =>
+  `px-3 py-1.5 rounded-lg text-[12px] font-medium transition-all flex items-center gap-1.5 ${
+    active ? 'bg-panel2 text-ink shadow-subtle' : 'text-inkfaint hover:text-ink'
+  }`
+
+/** 分段切换的容器样式（同上两处共用） */
+const modeBarCls = 'flex gap-1 shrink-0 p-0.5 rounded-lg bg-panel border border-edge'
+
 // ---------------- 项目约束页（草稿由外壳统一保存） ----------------
 function ConstraintsPane({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const [mode, setMode] = useState<'edit' | 'preview'>(value.trim() ? 'preview' : 'edit')
-  const toggleCls = (active: boolean) =>
-    `px-3 py-1.5 rounded-lg text-[12px] font-medium transition-all ${active ? 'bg-panel2 text-ink shadow-subtle' : 'text-inkfaint hover:text-ink'}`
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -37,9 +51,9 @@ function ConstraintsPane({ value, onChange }: { value: string; onChange: (v: str
         <span className="text-[11px] text-inkdim truncate hidden sm:block">
           该项目下每个新对话自动阅读；对话进行中修改，下一条消息生效
         </span>
-        <div className="ml-auto flex gap-1 shrink-0 p-0.5 rounded-lg bg-panel border border-edge">
-          <button className={toggleCls(mode === 'edit')} onClick={() => setMode('edit')}>编辑</button>
-          <button className={toggleCls(mode === 'preview')} onClick={() => setMode('preview')}>预览</button>
+        <div className={`ml-auto ${modeBarCls}`}>
+          <button className={modeBtnCls(mode === 'edit')} onClick={() => setMode('edit')}>编辑</button>
+          <button className={modeBtnCls(mode === 'preview')} onClick={() => setMode('preview')}>预览</button>
         </div>
       </div>
 
@@ -152,11 +166,15 @@ function PolicyPane({ value, onChange }: { value: PlanMode; onChange: (v: PlanMo
 function LinksPane({
   project,
   onOpenConstraints,
+  onPendingChange,
 }: {
   project: Project
   onOpenConstraints: () => void
+  /** 文本模式存在未应用的改动时上报 true，外壳据此拦截「保存」以免手写内容静默丢失 */
+  onPendingChange: (pending: boolean) => void
 }) {
-  const { projects, projectLinks, addProjectLink, updateProjectLink, deleteProjectLink } = useSessions()
+  const { projects, projectLinks, addProjectLink, updateProjectLink, deleteProjectLink, loadProjectSettings } =
+    useSessions()
   const toast = useUI((s) => s.toast)
   const links = projectLinks.filter((l) => l.projectId === project.id)
   // 行内表单：id 缺省 = 新增，否则为编辑该条
@@ -164,6 +182,125 @@ function LinksPane({
   const [browseOpen, setBrowseOpen] = useState(false)
   const pathRef = useRef<HTMLInputElement | null>(null)
   const descRef = useRef<HTMLTextAreaElement | null>(null)
+
+  // ---------------- 视图模式：可视化（默认）/ 文本直编 ----------------
+  //
+  // 语义说明：两模式编辑的是**同一份数据**（服务端 project_links），差别只在编辑手段。
+  // 可视化沿用 Web 端既有风格「行内即落库」；文本模式手写后点「应用文本」按路径做增量同步
+  // （命中改、未命中增、缺失删）。这样既不破坏既有契约，也不会出现「界面上有、服务端没有」。
+  const [view, setView] = useState<'visual' | 'text'>('visual')
+  // 文本草稿。null = 尚未进入文本模式（首次切入时由当前已保存列表序列化播种），
+  // 这样文本里手改的内容不会因为别的 state 变化被静默覆盖。
+  const [text, setText] = useState<string | null>(null)
+  // 「已应用」快照：差异统计的基准。用它而不是实时 store 列表，避免落库异步回写期间
+  // 出现「刚点应用、按钮又亮着可再点一次」的重复提交窗口。
+  const [applied, setApplied] = useState<{ path: string; description: string }[]>([])
+  // 落库进行中（防止连点造成重复增/删请求）
+  const [applying, setApplying] = useState(false)
+  // applying 的同步镜像：setState 异步，重入判断必须看 ref（见 applyText 注释）
+  const applyingRef = useRef(false)
+
+  /** 进入文本模式：用已保存列表播种草稿与差异基准（单一种子来源，保证可预测） */
+  const enterTextMode = () => {
+    // 可视化模式的编辑只发生在可视化视图内，因此离开文本视图时草稿必然已应用或为空，
+    // 这里放心用「服务端列表」重新播种，避免用户带着过期草稿回来把新条目当「删除」提交。
+    setText(serializeLinks(links))
+    setApplied(links.map((l) => ({ path: l.path, description: l.description })))
+    setView('text')
+  }
+
+  // 切换项目时清空文本草稿：面板常驻挂载（见外壳注释），不清会把手写内容带到另一个项目上。
+  useEffect(() => {
+    setText(null)
+    setApplied([])
+    setForm(null)
+    setView('visual')
+  }, [project.id])
+
+  // 🚨 数据安全：文本模式草稿若「用户还没动过」（仍等于播种时的基准），必须跟随服务端列表重播种。
+  // 否则会出现这种致命时序：打开设置 → 立刻切文本（此时 loadProjectSettings 还没回来，草稿播种为空）
+  // → 列表到达 → 文本框仍是空的 → 用户敲一个字点「应用文本」→ 空文本被当成「全部删除」，数据清空。
+  useEffect(() => {
+    if (view !== 'text' || text === null) return
+    if (text !== serializeLinks(applied)) return // 用户已手改过，绝不覆盖
+    const fresh = links.map((l) => ({ path: l.path, description: l.description }))
+    if (serializeLinks(fresh) === serializeLinks(applied)) return
+    setText(serializeLinks(fresh))
+    setApplied(fresh)
+  }, [links, view, text, applied])
+
+  /** 文本实时解析：任何格式问题都要立刻可见，禁止带着错误落库 */
+  const parsed = useMemo(
+    () => (text === null ? null : parseLinks(text, { selfPath: project.path })),
+    [text, project.path],
+  )
+  /** 文本 vs 已应用快照的实时差异 */
+  const change = useMemo(
+    () => (parsed && parsed.ok ? linkChangeSummary(parsed.links, applied) : null),
+    [parsed, applied],
+  )
+
+  // 上报「文本里有未应用的改动」（含格式错误的情形）：外壳据此拦截「保存」关窗，
+  // 否则用户手写但未点「应用文本」的内容会随弹窗关闭静默消失。
+  useEffect(() => {
+    onPendingChange(view === 'text' && (!!(parsed && !parsed.ok) || !!change?.changed))
+  }, [view, parsed, change, onPendingChange])
+
+  /** 应用文本：按路径增量同步到服务端（命中改 / 未命中增 / 缺失删），完成后回读服务端真值 */
+  const applyText = async (): Promise<boolean> => {
+    // applyingRef 而非 applying 做重入保护：setState 是异步的，连点时闭包里的 applying 仍是旧值，
+    // 单靠它会让同一批增/删请求被发两遍（表现为重复条目或删除 404）。
+    if (!parsed || !parsed.ok || applyingRef.current) return false
+    const plan = planLinkSync(parsed.links, links)
+    if (plan.toAdd.length === 0 && plan.toUpdate.length === 0 && plan.toDelete.length === 0) {
+      toast('info', '文本与已保存数据一致，无需应用')
+      return true
+    }
+    // 删除是不可逆的（服务端没有软删除回收站）：文本模式最容易「少写一块就当成删除」，
+    // 这里必须显式确认，避免误删掉手上没意识到的条目。
+    if (plan.toDelete.length > 0) {
+      const names = links
+        .filter((l) => plan.toDelete.includes(l.id))
+        .map((l) => l.path.split(/[\\/]/).filter(Boolean).pop() || l.path)
+        .join('、')
+      if (!window.confirm(`文本中已不含以下 ${plan.toDelete.length} 个条目，应用后将从服务端移除：\n${names}\n\n继续？`)) return false
+    }
+    applyingRef.current = true
+    setApplying(true)
+    try {
+      // 先增/改，后删：若中途失败，宁可多留也不要把已存在的条目先删掉造成数据丢失
+      await Promise.all([
+        ...plan.toAdd.map((a) => addProjectLink(project.id, a.path, a.description)),
+        ...plan.toUpdate.map((u) => updateProjectLink(u.id, u.path, u.description)),
+      ])
+      for (const d of plan.toDelete) await deleteProjectLink(d)
+      // 回读服务端真值作为新的差异基准：若拿本地推演当快照，一旦某条请求失败，
+      // 界面会显示「已应用」而服务端并没有，属于典型假成功。
+      await loadProjectSettings(project.id)
+      const fresh = useSessions.getState().projectLinks.filter((l) => l.projectId === project.id)
+      setApplied(fresh.map((l) => ({ path: l.path, description: l.description })))
+      toast(
+        'success',
+        `已应用：新增 ${plan.toAdd.length} · 修改 ${plan.toUpdate.length} · 删除 ${plan.toDelete.length}`,
+      )
+      return true
+    } finally {
+      applyingRef.current = false
+      setApplying(false)
+    }
+  }
+
+  /** 切回可视化：先拦格式错误，再把未应用的文本改动落库（否则用户手写内容会静默消失） */
+  const backToVisual = async () => {
+    if (parsed && !parsed.ok) {
+      toast('warn', '文本存在格式问题，请先修正再切回可视化')
+      return
+    }
+    // 应用失败或用户在删除确认里点了取消 → 停留在文本模式，绝不静默丢弃手写内容
+    if (change?.changed && !(await applyText())) return
+    setForm(null)
+    setView('visual')
+  }
 
   // 项目目录宿主由**该项目自身的执行面**派生（D3-C F3.1）：不能跟随侧栏当前选中的
   // 工作空间——否则在空间 A 的项目里点「浏览」却列出空间 B 的目录，路径与执行面失真。
@@ -203,8 +340,8 @@ function LinksPane({
       toast('warn', '该目录已关联')
       return
     }
-    if (form.id) updateProjectLink(form.id, path, description)
-    else addProjectLink(project.id, path, description)
+    if (form.id) void updateProjectLink(form.id, path, description)
+    else void addProjectLink(project.id, path, description)
     setForm(null)
     toast('success', form.id ? '关联项目已更新' : '关联项目已添加')
   }
@@ -212,7 +349,7 @@ function LinksPane({
   const remove = (l: { id: string; path: string }) => {
     const name = l.path.split(/[\\/]/).filter(Boolean).pop() || l.path
     if (!window.confirm(`移除对「${name}」的关联？`)) return
-    deleteProjectLink(l.id)
+    void deleteProjectLink(l.id)
     if (form?.id === l.id) setForm(null)
     toast('success', '关联已移除')
   }
@@ -223,112 +360,192 @@ function LinksPane({
 
   return (
     <div className="flex flex-col h-full min-h-0">
+      {/* 标题行：只有标题 + 说明 + 靠右的模式切换（添加按钮另起一行，对齐老版本） */}
       <div className="flex items-center gap-2 mb-2 shrink-0">
         <div className="font-medium text-[14px]">关联项目</div>
         <span className="text-[11px] text-inkdim truncate hidden sm:block">
           新对话会一并注入关联说明；与本项目约束冲突时，以关联项目为准
         </span>
-        <Button size="sm" variant="soft" className="ml-auto shrink-0" onClick={startAdd}>+ 添加关联项目</Button>
+        {/* 模式切换：可视化（默认，行内表单）/ 文本（直接手写，实时校验）—— 恒靠右 */}
+        <div className={`ml-auto ${modeBarCls}`}>
+          <button
+            className={modeBtnCls(view === 'visual')}
+            title="可视化：选目录 + 行内表单撰写说明"
+            onClick={() => view === 'visual' || void backToVisual()}
+          >
+            <List size={12} />
+            <span className="hidden sm:inline">可视化</span>
+          </button>
+          <button
+            className={modeBtnCls(view === 'text')}
+            title="文本：按「path: 目录」分块直接手写"
+            onClick={() => view === 'text' || enterTextMode()}
+          >
+            <FileCode size={12} />
+            <span className="hidden sm:inline">文本</span>
+          </button>
+        </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-2 pr-1">
-        {/* 添加 / 编辑表单 */}
-        {form && (
-          <div className="border border-accent/40 rounded-xl p-3 bg-panel2/40 flex flex-col gap-2 shrink-0">
-            <label className="block">
-              <div className="text-[12px] text-inkdim mb-1">关联目录</div>
-              <div className="flex items-center gap-1.5">
-                <input
-                  ref={pathRef}
-                  className={inputCls}
-                  placeholder="点「浏览」选择，或直接粘贴路径"
-                  value={form.path}
-                  onChange={(e) => setForm({ ...form, path: e.target.value })}
-                />
-                <Button
-                  size="sm"
-                  variant="soft"
-                  className="shrink-0"
-                  disabled={!dirHost.canBrowse || !dirHost.host}
-                  title={dirHost.canBrowse ? (dirHost.lockNote ?? `在「${wsHostLabel}」中选择目录`) : dirHost.reason}
-                  onClick={() => setBrowseOpen(true)}
-                >
-                  <FolderSearch size={13} />
-                  浏览
-                </Button>
-              </div>
-              <div className="text-[11px] text-inkfaint mt-1">
-                {dirHost.canBrowse ? (dirHost.lockNote ?? `将从当前工作区（${wsHostLabel}）列举目录`) : dirHost.reason}
-              </div>
-            </label>
-            <label className="block">
-              <div className="text-[12px] text-inkdim mb-1">说明</div>
-              <textarea
-                ref={descRef}
-                className="w-full min-h-[80px] p-2.5 rounded-lg bg-panel2 border border-edge text-[13px] leading-relaxed outline-none focus:border-accent resize-none"
-                placeholder="说明该关联项目：用途、依赖关系、目录约定、注意事项等（Markdown）…"
-                value={form.description}
-                onChange={(e) => setForm({ ...form, description: e.target.value })}
-              />
-            </label>
-            <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" onClick={() => setForm(null)}>取消</Button>
-              <Button size="sm" variant="primary" onClick={commitForm}>确定</Button>
+      {view === 'text' ? (
+        // ---------------- 文本模式：直接手写，实时校验 + 差异监控 ----------------
+        <div className="flex-1 min-h-0 flex flex-col">
+          <textarea
+            className="flex-1 min-h-[200px] sm:min-h-0 bg-panel2 border border-edge rounded-xl p-3.5 text-[13px] font-mono leading-relaxed outline-none focus:border-accent resize-none text-ink"
+            value={text ?? ''}
+            spellCheck={false}
+            placeholder={LINKS_TEXT_TEMPLATE}
+            onChange={(e) => setText(e.target.value)}
+          />
+          {parsed && !parsed.ok ? (
+            <div className="shrink-0 mt-2 border border-err/40 bg-err/10 rounded-lg px-3 py-2 text-[11px] text-err flex flex-col gap-0.5 max-h-24 overflow-y-auto">
+              <span className="font-medium">文本格式有问题，修正后才能应用或切回可视化：</span>
+              {parsed.issues.map((it, i) => (
+                <span key={i}>· {it.message}</span>
+              ))}
             </div>
-          </div>
-        )}
-
-        {/* 当前项目：列表首行，只读 */}
-        <div className="border border-edge rounded-xl p-3 bg-panel2/60 shrink-0">
-          <div className="flex items-center gap-2">
-            <span className="text-[13px] font-medium truncate">{project.name}</span>
-            <span className="text-[11px] text-inkdim font-mono truncate flex-1" title={project.path}>
-              {project.path || '未绑定目录'}
-            </span>
-            <span className="text-[11px] text-inkdim shrink-0 hidden sm:block">当前项目 · 只读</span>
-            {(project.constraints ?? '').trim() ? (
-              <button
-                className="text-[11px] text-accent hover:underline shrink-0"
-                title="查看项目约束"
-                onClick={onOpenConstraints}
+          ) : (
+            <div className="shrink-0 mt-2 text-[11px] flex items-center gap-2 flex-wrap">
+              <span className="text-ok shrink-0">格式正确</span>
+              <span className="text-inkdim shrink-0">识别 {change?.total ?? 0} 个关联项目</span>
+              <span className="text-inkfaint shrink-0">·</span>
+              {change?.changed ? (
+                <span className="flex items-center gap-1.5 shrink-0">
+                  <span className="px-1.5 py-0.5 rounded bg-ok/15 text-ok">新增 {change.added}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-warn/15 text-warn">修改 {change.updated}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-err/15 text-err">删除 {change.removed}</span>
+                  <span className="text-ink/80">相对已保存数据 · 待应用</span>
+                </span>
+              ) : (
+                <span className="text-inkdim">与已保存数据一致</span>
+              )}
+              <Button
+                size="sm"
+                variant="primary"
+                className="ml-auto shrink-0"
+                disabled={!change?.changed || applying}
+                onClick={() => void applyText()}
               >
-                已设约束
-              </button>
-            ) : null}
+                {applying ? '应用中…' : '应用文本'}
+              </Button>
+            </div>
+          )}
+          <div className="shrink-0 mt-1 text-[11px] text-inkfaint">
+            每块以「path: 目录」开头，其后所有行属于该块说明；「---」仅作视觉分隔。
+            目录名、对方项目约束等由服务端按路径实时派生，无需手写。
           </div>
         </div>
+      ) : (
+        // 可视化分支：添加按钮固定在滚动区之外（列表滚动时按钮不跟着滚走），与老版本一致
+        <div className="flex-1 min-h-0 flex flex-col">
+          {/* 添加按钮独占一行靠右（参照老版本 harness_mini 的 justify-end 排布） */}
+          <div className="shrink-0 flex items-center justify-end mb-2">
+            <Button size="sm" variant="soft" onClick={startAdd}>
+              <FolderGit2 size={13} />
+              添加关联项目
+            </Button>
+          </div>
 
-        {/* 关联项目条目 */}
-        {links.map((l) => (
-          <div key={l.id} className="border border-edge rounded-xl p-3 bg-panel2/30 shrink-0">
-            <div className="flex items-center gap-2">
-              <Folder size={14} className="text-accent shrink-0" />
-              <span className="text-[13px] font-medium shrink-0">
-                {l.path.split(/[\\/]/).filter(Boolean).pop() || l.path}
-              </span>
-              <span className="text-[11px] text-inkdim font-mono truncate flex-1" title={l.path}>{l.path}</span>
-              {linkedHasConstraints(l.path) && (
-                <span className="text-[11px] text-accent shrink-0 hidden sm:block" title="该目录对应的项目已设置约束，注入时一并带上">
-                  已注入该项目约束
+          <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-2 pr-1">
+            {/* 添加 / 编辑表单 */}
+            {form && (
+              <div className="border border-accent/40 rounded-xl p-3 bg-panel2/40 flex flex-col gap-2 shrink-0">
+                <label className="block">
+                  <div className="text-[12px] text-inkdim mb-1">关联目录</div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={pathRef}
+                      className={inputCls}
+                      placeholder="点「浏览」选择，或直接粘贴路径"
+                      value={form.path}
+                      onChange={(e) => setForm({ ...form, path: e.target.value })}
+                    />
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      className="shrink-0"
+                      disabled={!dirHost.canBrowse || !dirHost.host}
+                      title={dirHost.canBrowse ? (dirHost.lockNote ?? `在「${wsHostLabel}」中选择目录`) : dirHost.reason}
+                      onClick={() => setBrowseOpen(true)}
+                    >
+                      <FolderSearch size={13} />
+                      浏览
+                    </Button>
+                  </div>
+                  <div className="text-[11px] text-inkfaint mt-1">
+                    {dirHost.canBrowse ? (dirHost.lockNote ?? `将从当前工作区（${wsHostLabel}）列举目录`) : dirHost.reason}
+                  </div>
+                </label>
+                <label className="block">
+                  <div className="text-[12px] text-inkdim mb-1">说明</div>
+                  <textarea
+                    ref={descRef}
+                    className="w-full min-h-[80px] p-2.5 rounded-lg bg-panel2 border border-edge text-[13px] leading-relaxed outline-none focus:border-accent resize-none"
+                    placeholder="说明该关联项目：用途、依赖关系、目录约定、注意事项等（Markdown）…"
+                    value={form.description}
+                    onChange={(e) => setForm({ ...form, description: e.target.value })}
+                  />
+                </label>
+                <div className="flex justify-end gap-2">
+                  <Button size="sm" variant="ghost" onClick={() => setForm(null)}>取消</Button>
+                  <Button size="sm" variant="primary" onClick={commitForm}>确定</Button>
+                </div>
+              </div>
+            )}
+
+            {/* 当前项目：列表首行，只读 */}
+            <div className="border border-edge rounded-xl p-3 bg-panel2/60 shrink-0">
+              <div className="flex items-center gap-2">
+                <span className="text-[13px] font-medium truncate">{project.name}</span>
+                <span className="text-[11px] text-inkdim font-mono truncate flex-1" title={project.path}>
+                  {project.path || '未绑定目录'}
                 </span>
-              )}
-              <Button size="sm" variant="ghost" className="shrink-0" onClick={() => setForm({ id: l.id, path: l.path, description: l.description })}>编辑</Button>
-              <Button size="sm" variant="ghost" className="text-err hover:text-err shrink-0" onClick={() => remove(l)}>删除</Button>
+                <span className="text-[11px] text-inkdim shrink-0 hidden sm:block">当前项目 · 只读</span>
+                {(project.constraints ?? '').trim() ? (
+                  <button
+                    className="text-[11px] text-accent hover:underline shrink-0"
+                    title="查看项目约束"
+                    onClick={onOpenConstraints}
+                  >
+                    已设约束
+                  </button>
+                ) : null}
+              </div>
             </div>
-            {l.description.trim() && (
-              <div className="text-[12px] text-inkdim mt-1.5 whitespace-pre-wrap break-words max-h-20 overflow-y-auto">
-                {l.description}
+
+            {/* 关联项目条目 */}
+            {links.map((l) => (
+              <div key={l.id} className="border border-edge rounded-xl p-3 bg-panel2/30 shrink-0">
+                <div className="flex items-center gap-2">
+                  <Folder size={14} className="text-accent shrink-0" />
+                  <span className="text-[13px] font-medium shrink-0">
+                    {l.path.split(/[\\/]/).filter(Boolean).pop() || l.path}
+                  </span>
+                  <span className="text-[11px] text-inkdim font-mono truncate flex-1" title={l.path}>{l.path}</span>
+                  {linkedHasConstraints(l.path) && (
+                    <span className="text-[11px] text-accent shrink-0 hidden sm:block" title="该目录对应的项目已设置约束，注入时一并带上">
+                      已注入该项目约束
+                    </span>
+                  )}
+                  <Button size="sm" variant="ghost" className="shrink-0" onClick={() => setForm({ id: l.id, path: l.path, description: l.description })}>编辑</Button>
+                  <Button size="sm" variant="ghost" className="text-err hover:text-err shrink-0" onClick={() => remove(l)}>删除</Button>
+                </div>
+                {l.description.trim() && (
+                  <div className="text-[12px] text-inkdim mt-1.5 whitespace-pre-wrap break-words max-h-20 overflow-y-auto">
+                    {l.description}
+                  </div>
+                )}
+              </div>
+            ))}
+
+            {links.length === 0 && !form && (
+              <div className="flex-1 flex items-center justify-center text-inkfaint text-[13px]">
+                暂无关联项目。点击「添加关联项目」并撰写说明，或切到「文本」直接手写
               </div>
             )}
           </div>
-        ))}
-
-        {links.length === 0 && !form && (
-          <div className="flex-1 flex items-center justify-center text-inkfaint text-[13px]">
-            暂无关联项目。点击「添加关联项目」并撰写说明
-          </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* 目录选择器：host 由项目自身执行面严格派生（不可切换宿主），选中即回填路径 */}
       <DirectoryPicker
@@ -557,6 +774,9 @@ export function ProjectModal({ project, onClose }: { project: Project | null; on
   // 草稿：约束文本 + 计划模式；打开时装载，「应用 / 保存」时统一落服务端（关联项目 / 审批规则为行内即时提交）
   const [constraints, setConstraints] = useState('')
   const [planMode, setPlanMode] = useState<PlanMode>('standard')
+  // 关联项目「文本」模式里是否有未应用的改动（由 LinksPane 上报）：
+  // 保存 = 关窗，若不拦，用户手写完但没点「应用文本」的内容会随关窗静默消失。
+  const [linksPending, setLinksPending] = useState(false)
 
   // 打开（或切换项目）时重置页面与草稿
   useEffect(() => {
@@ -584,6 +804,12 @@ export function ProjectModal({ project, onClose }: { project: Project | null; on
 
   // 保存：保存数据并关闭窗口
   const save = () => {
+    // 关联项目文本模式还有未应用的改动时不许直接关窗（见 linksPending 注释）
+    if (linksPending) {
+      toast('warn', '「关联项目」文本还有未应用的改动，请先点「应用文本」或修正格式')
+      setTab('links')
+      return
+    }
     if (dirty) apply()
     onClose()
   }
@@ -627,11 +853,27 @@ export function ProjectModal({ project, onClose }: { project: Project | null; on
         </div>
 
         <div className="flex-1 p-3 sm:p-4 min-w-0 min-h-0">
-          {tab === 'constraints' && <ConstraintsPane value={constraints} onChange={setConstraints} />}
-          {tab === 'policy' && <PolicyPane value={planMode} onChange={setPlanMode} />}
-          {tab === 'links' && <LinksPane project={project} onOpenConstraints={() => setTab('constraints')} />}
-          {tab === 'approvals' && <ApprovalsPane projectId={project.id} />}
-          {tab === 'data' && <DataScopePane projectId={project.id} />}
+          {/* 各页常驻挂载（仅隐藏）：切 tab 不卸载，避免关联项目「文本」页里尚未通过解析的
+              手写内容随卸载静默消失（与老版本 harness_mini 同一约束）。 */}
+          <div className={tab === 'constraints' ? 'h-full min-h-0' : 'hidden'}>
+            <ConstraintsPane value={constraints} onChange={setConstraints} />
+          </div>
+          <div className={tab === 'policy' ? 'h-full min-h-0' : 'hidden'}>
+            <PolicyPane value={planMode} onChange={setPlanMode} />
+          </div>
+          <div className={tab === 'links' ? 'h-full min-h-0' : 'hidden'}>
+            <LinksPane
+              project={project}
+              onOpenConstraints={() => setTab('constraints')}
+              onPendingChange={setLinksPending}
+            />
+          </div>
+          <div className={tab === 'approvals' ? 'h-full min-h-0' : 'hidden'}>
+            <ApprovalsPane projectId={project.id} />
+          </div>
+          <div className={tab === 'data' ? 'h-full min-h-0' : 'hidden'}>
+            <DataScopePane projectId={project.id} />
+          </div>
         </div>
       </div>
     </Modal>

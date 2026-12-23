@@ -211,6 +211,16 @@ interface ChatState {
   cachedTokens: number
   lastError: string | null
   /**
+   * 上下文压缩提示（非错误、非消息）。
+   *
+   * 为什么单独一个字段而不是插一条 system 消息：
+   * 消息流按 turnSeq 分组成「用户问 → 过程抽屉 → 最终答复」三段，
+   * 只渲染 role=user/assistant，system 消息会被静默丢弃（看不见）。
+   * 而压缩是 **Run 级的时间线事件**，不属于任何一轮，塞进消息流既渲染不出，
+   * 又会被后续「重拉快照」覆盖掉。因此用独立槽位，由视图层在消息流上方渲染。
+   */
+  compactionNotice: { message: string; at: number } | null
+  /**
    * 当前 Run 的阶段（决定「加载中」文案）。
    *
    * posting = POST /runs 在途（服务端在建库/落库/记忆召回/SOP读盘/工具检索）
@@ -705,7 +715,48 @@ export const useChat = create<ChatState>((set, get) => {
             stepStartAt = now2
             break
           }
+          case 'compacted': {
+            // 压缩成功：写进独立的 Run 级提示槽，由视图层在消息流上方渲染。
+            //
+            // 为什么不能插 system 消息（踩过的坑）：
+            // MessageList 按 turnSeq 分组只渲染 role=user/assistant，
+            // system 消息会被**静默丢弃**——插了等于没插，用户依然看不到。
+            // 而压缩是 Run 级时间线事件，不属于任何一轮，独立槽位才是对的落点。
+            //
+            // 仍然绝不 settleRun：压缩与 Run 终态正交。
+            set({
+              compactionNotice: { message: e.message, at: Date.now() },
+            })
+            break
+          }
           case 'error': {
+            // 🚨 两类完全不同的语义共用 error 事件，必须靠 scope 分流（2026-12 缺陷修复）
+            //
+            // ① scope=compaction：服务端把「压缩成功 / 压缩跳过」当作**可观测留痕**发出，
+            //    engine.go 的注释写得很明确——「压缩绝不能把明确失败变成未知状态」，
+            //    即这类事件与 Run 终态**正交**，可能出现在任意 step 之间。
+            //    旧实现在这里无条件 settleAfterReload('failed')，后果是：
+            //      - 弹红色错误条（用户以为会话崩了）；
+            //      - 强行把运行态收口成 failed，后续 delta/step 事件不再渲染（半截回答）。
+            //
+            // ② 其余 scope（含无 scope）：才是真正的 Run 非成功终态，保持原有收口。
+            if (e.scope === 'compaction') {
+              // 🚨 彻底静默，连 toast 都不弹（2026-12 二次修复）：
+              //    「系统内部何时折叠历史」是实现细节，用户既不能干预也不需知情。
+              //    上一版虽已不再把它当失败，但仍弹 info/warn toast，用户观感依旧是
+              //    「会话在报错/告警」——目标状态是零打扰。
+              //    只留 console.debug 供开发者自查（含 reason 原因码）。
+              //    同一产品原则：cancelled 不该显示成红色错误条。
+              if (e.code === 'agent.context_compacted') {
+                console.debug('[compaction] 已折叠历史为摘要', e.message)
+              } else {
+                console.debug('[compaction] 本次未压缩（原因码见下，非致命）', {
+                  reason: e.code,
+                  detail: e.message,
+                })
+              }
+              break
+            }
             // Run 非成功终态（failed）必须完整收口，否则 UI 会停在
             // 「气泡转圈 + 顶栏已连接」的假运行态。收口动作统一走 settleRun（单点）。
             // 先重拉快照：失败前已落库的工具结果/答复必须可见（见 settleAfterReload 注释）。
@@ -948,6 +999,7 @@ export const useChat = create<ChatState>((set, get) => {
     tokensOut: 0,
     cachedTokens: 0,
     lastError: null,
+    compactionNotice: null,
     runPhase: 'idle' as RunPhase,
     draft: '',
 

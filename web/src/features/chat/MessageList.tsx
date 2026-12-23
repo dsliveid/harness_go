@@ -6,7 +6,7 @@ import { VirtualList, type ScrollTarget } from '../../components/VirtualList'
 import { Modal, cn } from '../../components/ui'
 import { useUI } from '../../stores/uiStore'
 import { createPortal } from 'react-dom'
-import { AlertTriangle, ArrowDown, Check, ChevronUp, Clock, Copy, Download, Expand, ExternalLink, FileText, GitBranch, GitCompare, Image as ImageIcon, ImageOff, Loader2, RotateCcw, RotateCw, Sparkles, Trash2, Zap } from 'lucide-react'
+import { AlertTriangle, ArrowDown, Check, ChevronUp, Clock, Copy, Download, Expand, ExternalLink, FileText, GitBranch, GitCompare, Image as ImageIcon, ImageOff, Layers, Loader2, RotateCcw, RotateCw, Sparkles, Trash2, Zap } from 'lucide-react'
 import { ProcessDrawer, formatStepMs, formatStepTokens } from './ProcessDrawer'
 import { ReasoningCard } from './ReasoningCard'
 import { formatDuration, RunProgressInline, useLiveElapsed, type RunPhase } from './LiveProgress'
@@ -75,12 +75,22 @@ interface MessageThreadProps {
   earlierFailed?: boolean
   /** 点击触发位：由上层（持有 currentId 的 MessageList）调 loadEarlierMessages */
   onLoadEarlier?: () => void
+  /**
+   * 上下文压缩提示（Run 级时间线事件，不属于任何一轮）。
+   *
+   * 由上层从 chatStore 订阅后传入：MessageThread 被主对话与子进程浮窗共用，
+   * 浮窗场景不传即为不显示，避免把主会话的压缩提示串到浮窗里。
+   */
+  compactionNotice?: { message: string; at: number } | null
 }
 
 export function MessageList() {
   const { streaming, reasoning, fork, revertTo, reapply, deleteFrom, runPhase, ensureMessages, resumeRun } = useChat()
   const currentId = useSessions((s) => s.currentId)
   const messages = useChat((s) => s.messagesOf(currentId))
+  // 上下文压缩提示（Run 级，不属于任何一轮）。
+  // 单独订阅而不是并进 messages：压缩不是消息，塞进消息流会被轮次分组丢弃。
+  const compactionNotice = useChat((s) => s.compactionNotice)
   const loaded = useChat((s) => (currentId ? Boolean(s.loadedSessions[currentId]) : true))
   // 首屏截断记账（服务端 listMessages 的 has_more）→ 顶部「加载更早消息」触发位。
   // 服务端只回最近一页（默认 100 条），不接这个信号用户就永远看不到被截断的历史。
@@ -159,6 +169,7 @@ export function MessageList() {
         loadingEarlier={earlierLoading}
         earlierFailed={earlierFailed}
         onLoadEarlier={onLoadEarlier}
+        compactionNotice={compactionNotice}
       />
     </div>
   )
@@ -180,6 +191,7 @@ export function MessageThread({
   loadingEarlier = false,
   earlierFailed = false,
   onLoadEarlier,
+  compactionNotice = null,
 }: MessageThreadProps) {
   const scrollerRef = useRef<HTMLDivElement>(null)
   const [nearBottom, setNearBottom] = useState(true)
@@ -413,6 +425,7 @@ export function MessageThread({
         />
         <div ref={scrollerRef} className={scrollCls ? cn('flex-1 overflow-y-auto', scrollCls) : 'flex-1 overflow-y-auto px-3 sm:px-6 py-5'}>
           <div className="max-w-[860px] mx-auto space-y-2">
+            <CompactionNotice notice={compactionNotice} />
             {turns.map((t, i) => (
               <TurnBlock
                 key={t.turnSeq}
@@ -447,6 +460,13 @@ export function MessageThread({
         failed={earlierFailed}
         onLoad={onLoadEarlier}
       />
+      {/*
+        上下文压缩提示：与 LoadEarlierBar 同理放在滚动容器**之外**。
+        VirtualList 用 translateY 绝对定位，任何塞进其内部的前置节点都会改变
+        measureElement 的 start 基准、把已测量高度整体顶偏。
+        容器外只压缩可视高度，滚动的 totalSize 与已测高度完全不受影响。
+      */}
+      <CompactionNotice notice={compactionNotice} framed />
       <div ref={scrollerRef} className={scrollCls ? cn('flex-1 overflow-y-auto', scrollCls) : 'flex-1 overflow-y-auto px-3 sm:px-6 py-5'}>
         <div className="max-w-[860px] mx-auto">
           <VirtualList<TurnGroup>
@@ -473,6 +493,49 @@ export function MessageThread({
         </div>
       </div>
       {showJumpToLatest && <JumpToLatestButton onClick={jumpToLatest} />}
+    </div>
+  )
+}
+
+/**
+ * 上下文压缩提示条（Run 级时间线事件，不属于任何一轮对话）。
+ *
+ * 为什么需要它：用户明确反馈「触发了压缩但看不到实际效果」。
+ * 压缩成功后模型侧的上下文确实变小了，但这件事**在界面上毫无痕迹**，
+ * 用户无从判断机制是否工作、也看不到折叠了多少内容。
+ *
+ * 为什么不做成 toast（上一版踩过的坑）：
+ *   - toast 一闪而过，用户回头想看"到底折叠了什么"就没了；
+ *   - toast 天生带「警告/异常」色彩，而压缩是正常机制在工作，不是错误。
+ *
+ * 为什么不做成 system 消息：
+ *   MessageList 按 turnSeq 分组成「用户问 → 过程抽屉 → 最终答复」，
+ *   只渲染 role=user/assistant，system 消息会被**静默丢弃**（插了等于没插）。
+ *
+ * 位置：列表版在消息流顶部；虚拟列表版在滚动容器**外**（见调用处注释）。
+ */
+function CompactionNotice({
+  notice,
+  framed,
+}: {
+  notice: { message: string; at: number } | null
+  /** true = 由本组件自带上下留白（用于滚动容器外的独立横条） */
+  framed?: boolean
+}) {
+  if (!notice) return null
+  return (
+    <div className={cn('fade-in', framed ? 'shrink-0 flex justify-center pt-2.5 pb-1 px-3 sm:px-6' : '')}>
+      <div
+        className={cn(
+          'inline-flex items-start gap-1.5 rounded-lg border border-edge/70 bg-panel2/70',
+          'px-2.5 py-1.5 text-[11px] leading-relaxed text-inkdim',
+        )}
+        // 给排障者一个准确时间锚点（toast 会消失，这里不会）
+        title={`压缩发生于 ${new Date(notice.at).toLocaleString()}`}
+      >
+        <Layers size={12} className="shrink-0 mt-0.5 text-accent2" />
+        <span>{notice.message}</span>
+      </div>
     </div>
   )
 }

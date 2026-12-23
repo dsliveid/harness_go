@@ -353,9 +353,13 @@ interface SessionState {
    */
   setProjectDefaultAccessMode: (id: string, mode: 'confirm' | 'full') => Promise<void>
   // ---- 关联项目 / 审批规则（项目设置中管理） ----
-  addProjectLink: (projectId: string, path: string, description: string) => void
-  updateProjectLink: (id: string, path: string, description: string) => void
-  deleteProjectLink: (id: string) => void
+  // 三个关联项目动作返回 Promise<void>：可视化模式的行内操作不等它（沿用 fire-and-forget 体验），
+  // 但**文本模式批量同步必须能 await** —— 否则「应用文本」后立刻回读会拿到旧列表，
+  // 差异统计与界面都会停在过期状态（对外表现为「点了应用没反应」）。
+  // Promise 恒 resolve（失败时已 toast），调用方据此决定是否回读服务端真值。
+  addProjectLink: (projectId: string, path: string, description: string) => Promise<void>
+  updateProjectLink: (id: string, path: string, description: string) => Promise<void>
+  deleteProjectLink: (id: string) => Promise<void>
   addApprovalRule: (projectId: string, toolName: string, pattern: string) => void
   removeApprovalRule: (id: string) => void
   // ---- 数据权限策略 ----
@@ -1139,30 +1143,36 @@ export const useSessions = create<SessionState>((set, get) => ({
   // 三个动作都改为「先写服务端，成功后更新本地」：
   // 关联项目是项目设置的一部分，界面显示已加而服务端没有，属于典型假成功。
   addProjectLink: (projectId, path, description) => {
-    void api
+    return api
       .addProjectLink(projectId, { path: path.trim(), description })
       .then((saved) => set((s) => ({ projectLinks: [...s.projectLinks, saved] })))
-      .catch(() => useUI.getState().toast('error', '关联项目添加失败'))
+      .catch(() => {
+        useUI.getState().toast('error', '关联项目添加失败')
+      })
   },
   updateProjectLink: (id, path, description) => {
     const victim = get().projectLinks.find((l) => l.id === id)
-    if (!victim) return
-    void api
+    if (!victim) return Promise.resolve()
+    return api
       .updateProjectLink(victim.projectId, id, { path: path.trim(), description })
       .then(() =>
         set((s) => ({
           projectLinks: s.projectLinks.map((l) => (l.id === id ? { ...l, path: path.trim(), description } : l)),
         })),
       )
-      .catch(() => useUI.getState().toast('error', '关联项目更新失败'))
+      .catch(() => {
+        useUI.getState().toast('error', '关联项目更新失败')
+      })
   },
   deleteProjectLink: (id) => {
     const victim = get().projectLinks.find((l) => l.id === id)
-    if (!victim) return
-    void api
+    if (!victim) return Promise.resolve()
+    return api
       .removeProjectLink(victim.projectId, id)
       .then(() => set((s) => ({ projectLinks: s.projectLinks.filter((l) => l.id !== id) })))
-      .catch(() => useUI.getState().toast('error', '关联项目删除失败'))
+      .catch(() => {
+        useUI.getState().toast('error', '关联项目删除失败')
+      })
   },
 
   // ---- 审批规则（项目级；服务端为权威源） ----
