@@ -104,7 +104,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const closeMenu = () => setMenuFor(null)
 
   // ---------------- 菜单 / 弹窗构造 ----------------
-  // 复制服务会话 ID：与桌面端「复制会话 ID」对齐（排查问题时把 ID 给到服务端日志/制品）。
+  // 复制会话 ID：与桌面端「复制会话 ID」口径一致（排查问题时把 ID 给到服务端日志/制品）。
   // 🚨 必须走 copyText 统一入口（2026-12 缺陷「点击没反应」）：
   //    旧写法 `navigator.clipboard?.writeText(id).then(...)` 在非安全上下文
   //    （`http://<局域网IP>:端口`，本项目常态）下 `navigator.clipboard` 为 undefined，
@@ -113,15 +113,15 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   //    现改为「现代 API → execCommand 降级 → 仍失败则明文告知」三段式，绝不静默。
   const copySessionId = (id: string) => {
     void copyText(id).then((ok) => {
-      if (ok) toast('success', `已复制服务会话 ID：${id}`)
+      if (ok) toast('success', `已复制会话 ID：${id}`)
       // 兜底：复制不通时把 ID 明文给出，用户仍可手动选择复制（总比无反应强）
-      else toast('warn', `复制失败，请手动复制服务会话 ID：${id}`)
+      else toast('warn', `复制失败，请手动复制会话 ID：${id}`)
     })
   }
 
   const sessionMenu = (s: { id: string; title: string; projectId?: string }): MenuItem[] => [
     {
-      label: '复制服务会话 ID',
+      label: '复制会话 ID',
       icon: <ClipboardList size={12} className="text-inkdim" />,
       onClick: () => copySessionId(s.id),
     },

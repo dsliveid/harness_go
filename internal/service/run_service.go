@@ -950,7 +950,18 @@ func (s *RunService) createRun(
 		// 改造前这里硬编码空串，导致 prompt 里「## 项目约束」的渲染逻辑
 		// 永远不执行（死分支）。记忆有两条互补通道，这里是"始终该知道的背景"，
 		// 与 memory.Store 的"按相关性召回的命中"是不同用途，不能互相替代。
-		ProjectSummary: sop.LoadProjectSummary(sess.ProjectDir),
+		//
+		// 🔴 关联项目 + 项目自身约束（对齐老版本 project_section）：必须拼在这里，
+		// 不能塞进 SystemBase —— prompt.Builder 的渲染顺序是
+		// SystemBase → SOP → ## 项目约束 → 核心记忆，而关联段末尾的优先级声明
+		// 写的是「与**上方**「项目约束」冲突时以关联项目为准」。若把关联段放进
+		// SystemBase，它就跑到约束段之前，「上方」变成指向下方，模型找不到所指段落。
+		//
+		// 组装失败一律降级为空串：关联项目是背景增强，绝不阻断 Run。
+		ProjectSummary: joinNonEmpty(
+			s.buildProjectSection(ctx, sess.ProjectID).String(),
+			sop.LoadProjectSummary(sess.ProjectDir),
+		),
 		// 🔴 工具视图唯一入口（需求 2）：注入列表必须按**会话归属设备**投影，
 		// 而不是无条件取全局注册表（旧的 s.currentTools() 会在这个桌面端空间里
 		// 显示服务端 registry 的全部工具）。失败返回 nil → 零工具（fail-closed）。

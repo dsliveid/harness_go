@@ -1,5 +1,5 @@
 ﻿import { useEffect, useRef, useState } from 'react'
-import { PanelLeft, PanelLeftClose, Lock, Unlock, Moon, Sun, Settings, Bot, ChevronDown, Folder, LogOut, KeyRound, Globe, Monitor } from 'lucide-react'
+import { PanelLeft, PanelLeftClose, Lock, Unlock, Moon, Sun, Bug, Bot, ChevronDown, Folder, LogOut, KeyRound, Globe, Monitor } from 'lucide-react'
 import { useSessions } from '../stores/sessionStore'
 import { useUI } from '../stores/uiStore'
 import { useSettings } from '../stores/settingsStore'
@@ -11,7 +11,7 @@ import type { AccessMode } from '../types'
 
 export function TopBar() {
   const { sessions, currentId, setAccessMode, setModel, workspaces, activeWorkspaceId } = useSessions()
-  const { setSettings, theme, toggleTheme, sidebarOpen, toggleSidebar, toast, setBrowser } = useUI()
+  const { theme, toggleTheme, sidebarOpen, toggleSidebar, toast, setBrowser } = useUI()
   const { user, loggedInAt, expiresAt, logout } = useAuth()
   // 厂商列表以主库为唯一真源（settingsStore.loadProviders 从服务端拉取）——
   // 不要在前端内置任何厂商/模型清单，否则选中项不在列表里会导致选择器显示空白。
@@ -177,17 +177,17 @@ export function TopBar() {
           {theme === 'dark' ? <Moon size={15} /> : <Sun size={15} />}
         </IconButton>
       </div>
-      {/* 右上角设置下拉：原齿轮按钮的直接打开设置改为下拉，
-          收纳「网页调试 / 虚拟桌面 / 程序设置」三项。
+      {/* 右上角调试入口：按钮本身是「调试」，下拉收纳调试相关项
+          （网页调试 / 虚拟桌面）。
           虚拟桌面目前只做入口占位，功能未实现（禁用态 + 提示，绝不渲染成点了没反应的假按钮）。 */}
       <div className="relative flex items-center" ref={toolsRef}>
         <IconButton
           onClick={() => setToolsOpen((v) => !v)}
-          title="更多工具与设置"
-          ariaLabel="更多工具与设置"
+          title="调试"
+          ariaLabel="调试"
           active={toolsOpen}
         >
-          <Settings size={15} />
+          <Bug size={15} />
         </IconButton>
 
         {toolsOpen && (
@@ -211,17 +211,6 @@ export function TopBar() {
               <Monitor size={13} className="shrink-0" />
               <span>虚拟桌面</span>
               <span className="ml-auto text-[10px] font-mono">待实现</span>
-            </button>
-
-            <div className="my-1 h-px bg-edge/60" />
-
-            <button
-              type="button"
-              onClick={() => { setToolsOpen(false); setSettings(true) }}
-              className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-inkdim hover:bg-panel2 hover:text-ink transition-colors text-left"
-            >
-              <Settings size={13} className="shrink-0" />
-              <span>程序设置</span>
             </button>
           </div>
         )}
